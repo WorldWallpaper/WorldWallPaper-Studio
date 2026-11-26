@@ -1,0 +1,149 @@
+{
+  "schema_version": 2,
+  "id": "clockwork_aria",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "钟间咏叹",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_three",
+    "scene_type": "webgl_shader",
+    "art_style": "机械音乐工坊",
+    "category": "机械与音乐",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "time",
+      "media"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "幽微沉浸",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "钟间咏叹",
+    "subtitle": "蓝白机械套印 · 本地时钟 · 翻屏齿轮 · 听歌吟唱",
+    "composition": "钟间咏叹 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "蓝白机械套印 · 本地时钟 · 翻屏齿轮 · 听歌吟唱",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "dff120fd17fb8ced21fb8e65f4a82c79db768349711331082f832bff3cf68d16",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "8d91b89bf8644d67d6738b07fe63e72bf71457910f632a787078da6b04ad8292",
+    "path": "@repo/samples/clockwork_aria.wwp.webp",
+    "size_bytes": 288180,
+    "verified": true,
+    "manifest": {
+      "id": "clockwork-aria-01",
+      "name": "钟间咏叹",
+      "subtitle": "蓝白机械套印 · 本地时钟 · 翻屏齿轮 · 听歌吟唱",
+      "author": "WorldWallpaper Studio",
+      "version": "1.1.9",
+      "scene_type": "webgl_shader",
+      "camera_mode": "static",
+      "capabilities": [
+        "time",
+        "media",
+        "page_scroll"
+      ],
+      "triangles": 0,
+      "draw_calls": 19,
+      "vram_mb": 24.0,
+      "max_fps": 60,
+      "idle_fps": 30
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "机械音乐工坊"
+      ],
+      "subject": [
+        "机械与音乐"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "昼夜光影",
+        "音乐律动"
+      ],
+      "mood": [
+        "幽微沉浸"
+      ]
+    },
+    "archived_paths": [
+      "samples/clockwork_aria.wwp.webp",
+      "android/app/src/main/assets/wallpapers/clockwork_aria.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:46+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:46+00:00"
+}

@@ -1,0 +1,163 @@
+{
+  "schema_version": 2,
+  "id": "cloudstep_tramway",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "视角之外 · 城市透视错觉",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_three",
+    "scene_type": "webgl_shader",
+    "art_style": "赛璐璐 3D 动漫",
+    "category": "城市与铁道",
+    "interaction_mode": "step_view",
+    "capabilities": [
+      "time",
+      "layout"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "清透呼吸",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "视角之外 · 城市透视错觉",
+    "subtitle": "2° 超长焦平面拼贴 · 2K 高清静态城景缓存 + 动态层 · 5 机位竖屏雨夜",
+    "composition": "视角之外 · 城市透视错觉 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "2° 超长焦平面拼贴 · 2K 高清静态城景缓存 + 动态层 · 5 机位竖屏雨夜",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "6d68ea79355f05b2f51d341e24e88e46c7eb74571525311cdcfd07dbc562e671",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "32a7fbeea8609b103da02d773571976f2e36ff91ef701dbd6cf9fa49d5247f85",
+    "path": "@repo/samples/cloudstep_tramway.wwp.webp",
+    "size_bytes": 755048,
+    "verified": true,
+    "manifest": {
+      "id": "cloudstep-tramway-01",
+      "name": "视角之外 · 城市透视错觉",
+      "subtitle": "2° 超长焦平面拼贴 · 2K 高清静态城景缓存 + 动态层 · 5 机位竖屏雨夜",
+      "author": "WorldWallpaper Studio",
+      "version": "5.1.0",
+      "scene_type": "webgl_shader",
+      "camera_mode": "dolly_unfold",
+      "triangles": 42000,
+      "draw_calls": 28,
+      "vram_mb": 26.0,
+      "max_fps": 60,
+      "idle_fps": 40,
+      "sky_top": [
+        0.02,
+        0.03,
+        0.11
+      ],
+      "sky_bottom": [
+        0.22,
+        0.22,
+        0.42
+      ],
+      "default_yaw_deg": 0.0,
+      "default_pitch_deg": 0.0,
+      "wide_yaw_deg": 28.0,
+      "wide_pitch_deg": 24.0,
+      "flat_fov_deg": 2.0,
+      "wide_fov_deg": 66.0,
+      "target_height_span": 28.0,
+      "default_distance": 38.0,
+      "page_spin_deg": 55.0
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "赛璐璐 3D 动漫"
+      ],
+      "subject": [
+        "城市与铁道"
+      ],
+      "features": [
+        "桌面翻页分镜切换",
+        "昼夜光影",
+        "桌面图标联动"
+      ],
+      "mood": [
+        "清透呼吸"
+      ]
+    },
+    "archived_paths": [
+      "samples/cloudstep_tramway.wwp.webp",
+      "android/app/src/main/assets/wallpapers/cloudstep_tramway.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:47+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:47+00:00"
+}

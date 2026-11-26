@@ -1,0 +1,624 @@
+{
+  "items": [
+    {
+      "id": "art-NraAYd",
+      "source_id": "art",
+      "source": "ArtStation · 趋势作品",
+      "category": "艺术",
+      "title": "Furong town",
+      "author": "lok du",
+      "url": "https://www.artstation.com/artwork/NraAYd",
+      "image": "https://cdnb.artstation.com/p/assets/images/images/104/302/065/20261124015457/smaller_square/lok-du-.jpg?1795506897",
+      "date": "2026-11-24",
+      "date_label": "发布",
+      "evidence_url": "https://www.artstation.com/projects.json?page=1&sorting=trending",
+      "metric": "趋势榜 #2 · 累计 368 赞",
+      "evidence": "采集时排在趋势列表第 2。作品页累计 1,267 次浏览。",
+      "kind": "cumulative",
+      "count": 368,
+      "unit": "赞",
+      "rank": 2,
+      "older_publication": false,
+      "momentum": "较 2026-11-24 的累计值 +218 赞",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 150,
+          "rank": 2
+        },
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 296,
+          "rank": 3
+        },
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 368,
+          "rank": 2
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏下半部，石阶沿着吊脚楼一路没入瀑布水雾，檐下挂着一盏纸灯。入夜时，灯光沿石阶逐级亮起，映出湿漉漉的青石。顶部留一片灰蓝雾给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "art-ayEAX9",
+      "source_id": "art",
+      "source": "ArtStation · 趋势作品",
+      "category": "艺术",
+      "title": "Hollow Forest",
+      "author": "Andreas Rocha",
+      "url": "https://www.artstation.com/artwork/ayEAX9",
+      "image": "https://cdnb.artstation.com/p/assets/images/images/104/302/169/smaller_square/andreas-rocha-hollowforest-web.jpg?1795507568",
+      "date": "2026-11-24",
+      "date_label": "发布",
+      "evidence_url": "https://www.artstation.com/projects.json?page=1&sorting=trending",
+      "metric": "趋势榜 #9 · 累计 113 赞",
+      "evidence": "采集时排在趋势列表第 9。作品页累计 405 次浏览。",
+      "kind": "cumulative",
+      "count": 113,
+      "unit": "赞",
+      "rank": 9,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 113,
+          "rank": 9
+        }
+      ],
+      "observed_at": "2026-11-24T22:23:34+08:00",
+      "current": false,
+      "idea": "两株中空老树从屏幕下沿拱向中央，树洞里有一窝发光的种子。手机倾斜时，几粒种子沿苔藓斜坡滚动，顶部无枝的灰蓝天幕留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:24:06+08:00"
+    },
+    {
+      "id": "bili-BV1Vhsm69E7q",
+      "source_id": "anime",
+      "source": "哔哩哔哩 · 动画热门",
+      "category": "动画",
+      "title": "《雾山五行 · 封界大战》超前PV",
+      "author": "哔哩哔哩国创",
+      "url": "https://www.bilibili.com/video/BV1Vhsm69E7q",
+      "image": "https://i2.hdslb.com/bfs/archive/c2e2fd63d089b98ce9eb7be2c865a10facaf556c.jpg",
+      "date": "2026-11-22",
+      "date_label": "发布",
+      "evidence_url": "https://api.bilibili.com/x/web-interface/popular?ps=50&pn=1",
+      "metric": "热门第 19 条 · 累计 505,427 播放",
+      "evidence": "综合热门列表采样时的位置，视频累计 33,857 赞。",
+      "kind": "cumulative",
+      "count": 505427,
+      "unit": "播放",
+      "rank": 19,
+      "older_publication": false,
+      "momentum": "较 2026-11-24 的累计值 +18,398 播放",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 487029,
+          "rank": 19
+        },
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 499777,
+          "rank": 19
+        },
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 505427,
+          "rank": 19
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏两侧的墨色山脊在下半部夹出一道裂谷，五枚素陶印悬在谷口。单击桌面空白处，陶印依次亮起，五缕彩雾汇成一道横跨裂谷的光缝。顶部淡墨天幕留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "bili-BV17NyJz2E5D",
+      "source_id": "anime",
+      "source": "哔哩哔哩 · 动画热门",
+      "category": "动画",
+      "title": "详解【来自深渊】的全部七层！动漫界独一份的超神设定",
+      "author": "DIO君的假电台",
+      "url": "https://www.bilibili.com/video/BV17NyJz2E5D",
+      "image": "https://i2.hdslb.com/bfs/archive/e1771a3fd41b0a7226eeeb1eab1114f71dbb13c4.jpg",
+      "date": "2026-11-23",
+      "date_label": "发布",
+      "evidence_url": "https://api.bilibili.com/x/web-interface/popular?ps=50&pn=1",
+      "metric": "热门第 26 条 · 累计 756,635 播放",
+      "evidence": "综合热门列表采样时的位置，视频累计 21,822 赞。",
+      "kind": "cumulative",
+      "count": 756635,
+      "unit": "播放",
+      "rank": 26,
+      "older_publication": false,
+      "momentum": "较 2026-11-24 的累计值 +260,453 播放",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 496182,
+          "rank": 18
+        },
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 674615,
+          "rank": 15
+        },
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 756635,
+          "rank": 26
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏右侧是一口剖开的深井，七层岩台沿井壁交错探出，从浅处的苔绿过渡到井底的靛蓝。手机倾斜时，井中冷光掠过岩缘，照出每层的深浅。左侧暗岩面留给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "espn-401910037",
+      "source_id": "sports",
+      "source": "ESPN · NBA 比赛",
+      "category": "运动",
+      "title": "Portland Trail Blazers at Philadelphia 76ers",
+      "author": "ESPN",
+      "url": "https://www.espn.com/nba/game/_/gameId/401910037/trail-blazers-76ers",
+      "image": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/phi.png",
+      "date": "2026-11-24",
+      "date_label": "开赛（UTC）",
+      "evidence_url": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261123",
+      "metric": "现场观众 21,512 人",
+      "evidence": "Xfinity Mobile Arena 实际到场人数，终场比分 PHI 111、POR 128。",
+      "kind": "event",
+      "count": 21512,
+      "unit": "到场观众",
+      "rank": null,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 21512,
+          "rank": null
+        },
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 21512,
+          "rank": null
+        }
+      ],
+      "observed_at": "2026-11-24T22:23:34+08:00",
+      "current": false,
+      "idea": "一条像河道的木纹从竖屏下沿弯向篮架，砖红看台收在两侧。单击桌面空白处，橙球从画面底部沿弧线入网，顶部空看台的深色墙面留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:24:06+08:00"
+    },
+    {
+      "id": "espn-401910041",
+      "source_id": "sports",
+      "source": "ESPN · NBA 比赛",
+      "category": "运动",
+      "title": "Cleveland Cavaliers at Chicago Bulls",
+      "author": "ESPN",
+      "url": "https://www.espn.com/nba/game/_/gameId/401910041/cavaliers-bulls",
+      "image": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/chi.png",
+      "date": "2026-11-24",
+      "date_label": "开赛（UTC）",
+      "evidence_url": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261123",
+      "metric": "现场观众 20,150 人",
+      "evidence": "United Center 实际到场人数，终场比分 CHI 122、CLE 108。",
+      "kind": "event",
+      "count": 20150,
+      "unit": "到场观众",
+      "rank": null,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 20150,
+          "rank": null
+        },
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 20150,
+          "rank": null
+        }
+      ],
+      "observed_at": "2026-11-24T22:23:34+08:00",
+      "current": false,
+      "idea": "竖屏下方用俯视角呈现半片球场，酒红与暖白的鞋印在罚球线交错。完成翻页后，两串鞋印从底线依次亮到篮下，上方深棕木地板留给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:24:06+08:00"
+    },
+    {
+      "id": "bili-BV1VUySzfEyR",
+      "source_id": "esports",
+      "source": "哔哩哔哩 · 电竞动态",
+      "category": "电竞",
+      "title": "【BLG夺冠纪念】《登神》千早爱音版MV！",
+      "author": "丰川爱音一直迷路中",
+      "url": "https://www.bilibili.com/video/BV1VUySzfEyR",
+      "image": "https://i0.hdslb.com/bfs/archive/772d4e70914e407278b4fff0c107c3b09baa9df5.jpg",
+      "date": "2026-11-23",
+      "date_label": "发布",
+      "evidence_url": "https://api.bilibili.com/x/web-interface/popular?ps=50&pn=2",
+      "metric": "热门第 84 条 · 累计 152,575 播放",
+      "evidence": "综合热门列表采样时的位置，视频累计 36,590 赞。",
+      "kind": "cumulative",
+      "count": 152575,
+      "unit": "播放",
+      "rank": 84,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 152575,
+          "rank": 84
+        }
+      ],
+      "observed_at": "2026-11-24T22:23:34+08:00",
+      "current": false,
+      "idea": "银发乐手站在竖屏下方的末级石阶，琴弦上的光点一路升向空中的玻璃冠。音乐节拍变快时，光点加速攀升，顶部一片深紫夜色留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:24:06+08:00"
+    },
+    {
+      "id": "bili-BV18ryXzcEMk",
+      "source_id": "esports",
+      "source": "哔哩哔哩 · 电竞动态",
+      "category": "电竞",
+      "title": "《来自LPL的你》（三）BIN 和 宙斯初相遇，Chovy早已下决心~",
+      "author": "会魔法的白气球",
+      "url": "https://www.bilibili.com/video/BV18ryXzcEMk",
+      "image": "https://i2.hdslb.com/bfs/archive/b65a3af6bd0a4c1109233ff1db924f3298737cec.jpg",
+      "date": "2026-11-23",
+      "date_label": "发布",
+      "evidence_url": "https://api.bilibili.com/x/web-interface/popular?ps=50&pn=2",
+      "metric": "热门第 85 条 · 累计 269,991 播放",
+      "evidence": "综合热门列表采样时的位置，视频累计 13,915 赞。",
+      "kind": "cumulative",
+      "count": 269991,
+      "unit": "播放",
+      "rank": 85,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:20:48+08:00",
+          "count": 269991,
+          "rank": 85
+        }
+      ],
+      "observed_at": "2026-11-24T22:20:48+08:00",
+      "current": false,
+      "idea": "把赛场相遇想象成雨夜站台的交会。两名原创选手分立竖屏下方两侧，轨道向上汇聚。轻点道岔，一束灯沿轨道滑向远处，时钟融入站台吊牌。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:20:48+08:00"
+    },
+    {
+      "id": "bili-BV1epy5zfE1k",
+      "source_id": "esports",
+      "source": "哔哩哔哩 · 电竞动态",
+      "category": "电竞",
+      "title": "bro开麦一直指挥自己...",
+      "author": "欧寂o",
+      "url": "https://www.bilibili.com/video/BV1epy5zfE1k",
+      "image": "https://i2.hdslb.com/bfs/archive/4f50e059daa4ee8c7d114ab4f4363db50c388051.jpg",
+      "date": "2026-11-23",
+      "date_label": "发布",
+      "evidence_url": "https://api.bilibili.com/x/web-interface/popular?ps=50&pn=2",
+      "metric": "热门第 55 条 · 累计 1,072,466 播放",
+      "evidence": "综合热门列表采样时的位置，视频累计 44,521 赞。",
+      "kind": "cumulative",
+      "count": 1072466,
+      "unit": "播放",
+      "rank": 55,
+      "older_publication": false,
+      "momentum": "较 2026-11-24 的累计值 +222,600 播放",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 849866,
+          "rank": 9
+        },
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 1038099,
+          "rank": 25
+        },
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 1072466,
+          "rank": 55
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏右下角，一台长着独轮的小电台在训练场绕锥桶，头顶天线朝自己弯下。音乐节拍加快时，天线吐出一串声波，声波绕一圈钻回机身。左上方的哑蓝墙面留给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "steam-730",
+      "source_id": "games",
+      "source": "Steam · 在线峰值榜",
+      "category": "电竞",
+      "title": "Counter-Strike 2",
+      "author": "Steam",
+      "url": "https://store.steampowered.com/app/730/",
+      "image": "https://cdn.cloudflare.steamstatic.com/steam/apps/730/header.jpg",
+      "date": "2026-11-23",
+      "date_label": "榜期（UTC）",
+      "evidence_url": "https://api.steampowered.com/ISteamChartsService/GetMostPlayedGames/v1/?format=json",
+      "metric": "榜期峰值 1,092,874 人 · 第 1",
+      "evidence": "Steam 官方同期同时在线玩家峰值，反映竞技游戏参与度。赛事观众人数未披露。",
+      "kind": "snapshot",
+      "count": 1092874,
+      "unit": "峰值在线玩家",
+      "rank": 1,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 1092874,
+          "rank": 1
+        }
+      ],
+      "observed_at": "2026-11-24T22:23:34+08:00",
+      "current": true,
+      "idea": "竖屏下方，两枚方木棋子隔着窄巷停在纸板街区的对角。完成翻页时，两侧路灯依次亮到巷口，在中央照出交叠的光斑，上方素色屋顶留给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:24:06+08:00"
+    },
+    {
+      "id": "steam-578080",
+      "source_id": "games",
+      "source": "Steam · 在线峰值榜",
+      "category": "电竞",
+      "title": "PUBG: BATTLEGROUNDS",
+      "author": "Steam",
+      "url": "https://store.steampowered.com/app/578080/",
+      "image": "https://cdn.cloudflare.steamstatic.com/steam/apps/578080/header.jpg",
+      "date": "2026-11-23",
+      "date_label": "榜期（UTC）",
+      "evidence_url": "https://api.steampowered.com/ISteamChartsService/GetMostPlayedGames/v1/?format=json",
+      "metric": "榜期峰值 751,809 人 · 第 2",
+      "evidence": "Steam 官方同期同时在线玩家峰值，反映竞技游戏参与度。赛事观众人数未披露。",
+      "kind": "snapshot",
+      "count": 751809,
+      "unit": "峰值在线玩家",
+      "rank": 2,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-24T22:23:34+08:00",
+          "count": 751809,
+          "rank": 2
+        }
+      ],
+      "observed_at": "2026-11-24T22:23:34+08:00",
+      "current": true,
+      "idea": "海岛地图铺满竖屏下半部，岸边停着几艘折纸滑翔翼，岛心立着一座蓝色灯塔。手机倾斜时，翼影沿海岸滑向灯塔，上方平静海面留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-24T22:24:06+08:00"
+    },
+    {
+      "id": "art-gwPnyL",
+      "source_id": "art",
+      "source": "ArtStation · 趋势作品",
+      "category": "艺术",
+      "title": "Kemuri - Hub Plaza and Endless Stairs Environment",
+      "author": "Jason Cheung (Yi Kai)",
+      "url": "https://www.artstation.com/artwork/gwPnyL",
+      "image": "https://cdnb.artstation.com/p/assets/covers/images/104/119/967/smaller_square/jason-cheung-yi-kai-jason-cheung-yi-kai-kemuri-hubplaza-thumbnail.jpg?1794880349",
+      "date": "2026-11-24",
+      "date_label": "发布",
+      "evidence_url": "https://www.artstation.com/projects.json?page=1&sorting=trending",
+      "metric": "趋势榜 #16 · 累计 45 赞",
+      "evidence": "采集时排在趋势列表第 16。作品页累计 229 次浏览。",
+      "kind": "cumulative",
+      "count": 45,
+      "unit": "赞",
+      "rank": 16,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 45,
+          "rank": 16
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏底部是一座圆形石广场，几段没有扶手的楼梯盘旋升起，在屏幕右侧没入烟中。完成翻页时，烟里短暂显出下一段台阶。左侧留一条暗灰空带给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "bili-BV1NbyQznE34",
+      "source_id": "esports",
+      "source": "哔哩哔哩 · 电竞动态",
+      "category": "电竞",
+      "title": "《王者新模式》《全员一滴血》",
+      "author": "肖洋哥",
+      "url": "https://www.bilibili.com/video/BV1NbyQznE34",
+      "image": "https://i0.hdslb.com/bfs/archive/ec28e64f1eb5d39248353b4675308b9b30ffb35f.jpg",
+      "date": "2026-11-24",
+      "date_label": "发布",
+      "evidence_url": "https://api.bilibili.com/x/web-interface/popular?ps=50&pn=1",
+      "metric": "热门第 30 条 · 累计 681,801 播放",
+      "evidence": "综合热门列表采样时的位置，视频累计 20,645 赞。",
+      "kind": "cumulative",
+      "count": 681801,
+      "unit": "播放",
+      "rank": 30,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 605791,
+          "rank": 39
+        },
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 681801,
+          "rank": 30
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏下半部的方格擂台上，两只纸折甲虫隔线对峙，各自背着一粒红色光点。单击桌面空白处，它们同时翻身躲过一道扫光，落地时红点一闪。顶部深灰留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "espn-401909315",
+      "source_id": "sports",
+      "source": "ESPN · NBA 比赛",
+      "category": "运动",
+      "title": "Boston Celtics at Washington Wizards",
+      "author": "ESPN",
+      "url": "https://www.espn.com/nba/game/_/gameId/401909315/celtics-wizards",
+      "image": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/wsh.png",
+      "date": "2026-11-25",
+      "date_label": "开赛（UTC）",
+      "evidence_url": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261124",
+      "metric": "现场观众 20,028 人",
+      "evidence": "Capital One Arena 实际到场人数，终场比分 WSH 116、BOS 131。",
+      "kind": "event",
+      "count": 20028,
+      "unit": "到场观众",
+      "rank": null,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 20028,
+          "rank": null
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏下半部俯看一座球馆，松绿与酒红座席围着浅木球场，一颗篮球停在中圈。单击桌面空白处，球弹过中线，落地掀起一圈淡金倒影。上方暗色看台留给系统时钟。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "espn-401909314",
+      "source_id": "sports",
+      "source": "ESPN · NBA 比赛",
+      "category": "运动",
+      "title": "Detroit Pistons at Orlando Magic",
+      "author": "ESPN",
+      "url": "https://www.espn.com/nba/game/_/gameId/401909314/pistons-magic",
+      "image": "https://a.espncdn.com/i/teamlogos/nba/500/scoreboard/orl.png",
+      "date": "2026-11-25",
+      "date_label": "开赛（UTC）",
+      "evidence_url": "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261124",
+      "metric": "现场观众 19,352 人",
+      "evidence": "Kia Center 实际到场人数，终场比分 ORL 86、DET 104。",
+      "kind": "event",
+      "count": 19352,
+      "unit": "到场观众",
+      "rank": null,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-25T11:43:21+08:00",
+          "count": 19352,
+          "rank": null
+        }
+      ],
+      "observed_at": "2026-11-25T11:43:21+08:00",
+      "current": true,
+      "idea": "竖屏右侧的露天半场上，一颗篮球悬在篮筐上方，背后是砖红护墙和细窄的蓝色灯带。完成翻页时，球顺势入网，白网轻晃两下。左侧平整的暗砖墙留给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T11:44:35+08:00"
+    },
+    {
+      "id": "art-5edAaA",
+      "source_id": "art",
+      "source": "ArtStation · 趋势作品",
+      "category": "艺术",
+      "title": "Epic Environments Course: Swatches Academy",
+      "author": "Cullen Cole",
+      "url": "https://www.artstation.com/artwork/5edAaA",
+      "image": "https://cdnb.artstation.com/p/assets/covers/images/104/315/633/smaller_square/cullen-cole-cullen-cole-epicenvirocolor-b-vfinalv4thumbnail02.jpg?1795540449",
+      "date": "2026-11-24",
+      "date_label": "发布",
+      "evidence_url": "https://www.artstation.com/projects.json?page=1&sorting=trending",
+      "metric": "趋势榜 #13 · 累计 48 赞",
+      "evidence": "采集时排在趋势列表第 13。作品页累计 167 次浏览。",
+      "kind": "cumulative",
+      "count": 48,
+      "unit": "赞",
+      "rank": 13,
+      "older_publication": false,
+      "momentum": "",
+      "observations": [
+        {
+          "at": "2026-11-25T08:00:11+08:00",
+          "count": 48,
+          "rank": 13
+        }
+      ],
+      "observed_at": "2026-11-25T08:00:11+08:00",
+      "current": false,
+      "idea": "竖屏下半部的赭红峡谷由一叠斜插的颜料色片拼成，河流像一道钴蓝笔触。手机倾斜时，岩壁依次泛起金光，上半部的灰蓝天空留给桌面图标。",
+      "analysis": "Codex",
+      "analyzed_at": "2026-11-25T08:01:18+08:00"
+    }
+  ],
+  "last_success": "2026-11-25T11:43:21+08:00",
+  "last_attempt": "2026-11-25T11:43:21+08:00",
+  "last_ai_success": "2026-11-25T11:44:35+08:00",
+  "sources": {
+    "art": {
+      "label": "ArtStation · 趋势作品",
+      "last_success": "2026-11-25T11:43:21+08:00",
+      "error": "",
+      "count": 2
+    },
+    "anime": {
+      "label": "哔哩哔哩 · 动画热门",
+      "last_success": "2026-11-25T11:43:21+08:00",
+      "error": "",
+      "count": 2
+    },
+    "games": {
+      "label": "Steam · 在线峰值榜",
+      "last_success": "2026-11-24T22:23:34+08:00",
+      "error": "The read operation timed out",
+      "count": 2
+    },
+    "sports": {
+      "label": "ESPN · NBA 比赛",
+      "last_success": "2026-11-25T11:43:21+08:00",
+      "error": "",
+      "count": 2
+    },
+    "esports": {
+      "label": "哔哩哔哩 · 电竞动态",
+      "last_success": "2026-11-25T11:43:21+08:00",
+      "error": "",
+      "count": 2
+    }
+  },
+  "error": "",
+  "ai_error": ""
+}

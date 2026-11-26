@@ -1,0 +1,148 @@
+{
+  "schema_version": 2,
+  "id": "gacha_machine",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "扭一颗",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_2d_sprite",
+    "scene_type": "webgl_shader",
+    "art_style": "治愈扁平插画",
+    "category": "潮玩与互动",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "time",
+      "layout"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "轻快灵动",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "扭一颗",
+    "subtitle": "倾斜滚动，摇一摇洗牌，扭出四种夏日惊喜",
+    "composition": "扭一颗 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "倾斜滚动，摇一摇洗牌，扭出四种夏日惊喜",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "62a573e55b94b8bf7bf328bd9cd1dc064b0e45f86897df2690198db469b18361",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "78b53c97bba057e791861cddd73065cd2aa151ad4d673c2744a8fca2dff41f75",
+    "path": "@repo/samples/gacha_machine.wwp.webp",
+    "size_bytes": 298984,
+    "verified": true,
+    "manifest": {
+      "id": "gacha-machine",
+      "name": "扭一颗",
+      "subtitle": "倾斜滚动，摇一摇洗牌，扭出四种夏日惊喜",
+      "author": "WorldWallpaper Studio",
+      "version": "1.4.1",
+      "scene_type": "webgl_shader",
+      "camera_mode": "static",
+      "capabilities": [
+        "gravity",
+        "shake"
+      ],
+      "max_fps": 60,
+      "idle_fps": 24,
+      "triangles": 0,
+      "draw_calls": 1,
+      "vram_mb": 12
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "治愈扁平插画"
+      ],
+      "subject": [
+        "潮玩与互动"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "昼夜光影",
+        "桌面图标联动"
+      ],
+      "mood": [
+        "轻快灵动"
+      ]
+    },
+    "archived_paths": [
+      "samples/gacha_machine.wwp.webp",
+      "android/app/src/main/assets/wallpapers/gacha_machine.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:47+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:47+00:00"
+}

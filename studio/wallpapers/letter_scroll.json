@@ -1,0 +1,129 @@
+{
+  "schema_version": 2,
+  "id": "letter_scroll",
+  "version": 2,
+  "stage": "planning",
+  "origin": {
+    "kind": "idea",
+    "idea": "连环画长卷",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_shader_2d",
+    "scene_type": "webgl_shader",
+    "art_style": "手绘水彩插画",
+    "category": "自然与节气",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "time",
+      "layout"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "安静治愈",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "连环画长卷",
+    "subtitle": "",
+    "composition": "",
+    "motion": "",
+    "storyboard": "",
+    "linkages": [],
+    "references": [
+      {
+        "kind": "inspiration",
+        "url": "https://blogs.loc.gov/inside_adams/2025/04/lotte-reiniger/",
+        "title": "美国国会图书馆 · Lotte Reiniger 剪影动画",
+        "borrow": "",
+        "image": "https://blogs.loc.gov/inside_adams/files/2025/04/Lottie-2.png"
+      }
+    ]
+  },
+  "plan_digest": "7aae2795ddbc952f1ad5581de53f03d2481ddc90ac28f9b05fdac7cc88c50997",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "",
+    "path": "",
+    "size_bytes": 0,
+    "verified": false,
+    "manifest": {},
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": false,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "手绘水彩插画"
+      ],
+      "subject": [
+        "自然与节气"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "昼夜光影",
+        "桌面图标联动"
+      ],
+      "mood": [
+        "安静治愈"
+      ]
+    },
+    "archived_paths": []
+  },
+  "history": [],
+  "updated": "2026-11-24T18:34:23+00:00"
+}

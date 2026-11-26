@@ -1,0 +1,149 @@
+{
+  "schema_version": 2,
+  "id": "bottle_tides",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "瓶中潮汐",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_shader_2d",
+    "scene_type": "webgl_shader",
+    "art_style": "手绘水彩插画",
+    "category": "自然与节气",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "weather",
+      "media"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "清透呼吸",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "瓶中潮汐",
+    "subtitle": "天气改变海况，每一记鼓点推起瓶中的浪峰。",
+    "composition": "瓶中潮汐 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "天气改变海况，每一记鼓点推起瓶中的浪峰。",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "1a1afae695441a54372bb98878c365d9fbbc6a617f3c7a8e7544cf69e7672545",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "44bc7b04a71701cee0dd4531d445439ac101c05b7b12ddbe02b45a8d955b852e",
+    "path": "@repo/samples/bottle_tides.wwp.webp",
+    "size_bytes": 842584,
+    "verified": true,
+    "manifest": {
+      "id": "bottle-tides-01",
+      "name": "瓶中潮汐",
+      "subtitle": "天气改变海况，每一记鼓点推起瓶中的浪峰。",
+      "author": "WorldWallpaper Studio",
+      "version": "1.1.0",
+      "triangles": 47438,
+      "draw_calls": 3,
+      "vram_mb": 16.0,
+      "scene_type": "webgl_shader",
+      "camera_mode": "inspect_orbit",
+      "capabilities": [
+        "weather",
+        "media",
+        "music_beat"
+      ],
+      "max_fps": 60,
+      "idle_fps": 30
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "手绘水彩插画"
+      ],
+      "subject": [
+        "自然与节气"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "实时天气",
+        "音乐律动"
+      ],
+      "mood": [
+        "清透呼吸"
+      ]
+    },
+    "archived_paths": [
+      "samples/bottle_tides.wwp.webp",
+      "android/app/src/main/assets/wallpapers/bottle_tides.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:46+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:46+00:00"
+}

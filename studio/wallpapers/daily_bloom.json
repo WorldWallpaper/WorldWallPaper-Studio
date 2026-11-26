@@ -1,0 +1,137 @@
+{
+  "schema_version": 2,
+  "id": "daily_bloom",
+  "version": 2,
+  "stage": "planning",
+  "origin": {
+    "kind": "idea",
+    "idea": "每日一花",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_shader_2d",
+    "scene_type": "webgl_shader",
+    "art_style": "手绘水彩插画",
+    "category": "自然与节气",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "time",
+      "layout"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "安静治愈",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "每日一花",
+    "subtitle": "",
+    "composition": "",
+    "motion": "",
+    "storyboard": "",
+    "linkages": [],
+    "references": [
+      {
+        "kind": "inspiration",
+        "url": "https://www.nga.gov/artworks/106384-open-window-collioure",
+        "title": "马蒂斯 · 科利乌尔的敞窗",
+        "borrow": "",
+        "image": "https://api.nga.gov/iiif/a808f8b1-2567-4c5a-b227-220f5c1fd470/full/!800,800/0/default.jpg"
+      },
+      {
+        "kind": "inspiration",
+        "url": "https://americanart.si.edu/artwork/california-poppy-eschscholtzia-californica-25922",
+        "title": "Mary Vaux Walcott · California Poppy",
+        "borrow": "",
+        "image": "wallpapers/assets/daily_bloom/748900fe2408f5ff967e07fc70bffe584669e095181b66ada22a91aff0873ffe.webp",
+        "credit": "Smithsonian American Art Museum, Gift of the artist. 1970.355.303."
+      }
+    ]
+  },
+  "plan_digest": "0de58e4dee83241882255c747a0e0a158c4b8ee5ce32f94866b50ed7a44dea50",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "",
+    "path": "",
+    "size_bytes": 0,
+    "verified": false,
+    "manifest": {},
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": false,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "手绘水彩插画"
+      ],
+      "subject": [
+        "自然与节气"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "昼夜光影",
+        "桌面图标联动"
+      ],
+      "mood": [
+        "安静治愈"
+      ]
+    },
+    "archived_paths": []
+  },
+  "history": [],
+  "updated": "2026-11-24T18:34:23+00:00"
+}

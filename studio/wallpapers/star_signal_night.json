@@ -1,0 +1,157 @@
+{
+  "schema_version": 2,
+  "id": "star_signal_night",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "望星 · 星星加载中",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "star_signal_2d5",
+    "scene_type": "star_signal_2d5",
+    "art_style": "暗场发光粒子",
+    "category": "自然与节气",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "time",
+      "layout"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "幽微沉浸",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "望星 · 星星加载中",
+    "subtitle": "铁道故障信号灯 · 固定视角星空流",
+    "composition": "望星 · 星星加载中 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "铁道故障信号灯 · 固定视角星空流",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "7a2f7ca4b5075f412c18c7c4a84dfad6ceb4203928ce3bc58030d0c26427ab9f",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "a4095bf67cf8e0e0a7104c973379f8f33b0ec5961a11bbd57039f174ef47e25e",
+    "path": "@repo/samples/star_signal_night.wwp.webp",
+    "size_bytes": 6852,
+    "verified": true,
+    "manifest": {
+      "id": "star-signal-night-01",
+      "name": "望星 · 星星加载中",
+      "subtitle": "铁道故障信号灯 · 固定视角星空流",
+      "author": "WorldWallpaper Studio",
+      "version": "1.0.0",
+      "scene_type": "star_signal_2d5",
+      "triangles": 0,
+      "draw_calls": 18,
+      "vram_mb": 12.0,
+      "max_fps": 60,
+      "idle_fps": 30,
+      "sky_top": [
+        0.078,
+        0.11,
+        0.251
+      ],
+      "sky_bottom": [
+        0.263,
+        0.302,
+        0.478
+      ],
+      "default_yaw_deg": 0.0,
+      "default_pitch_deg": 0.0,
+      "default_distance": 1.0,
+      "page_spin_deg": 0.0
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "暗场发光粒子"
+      ],
+      "subject": [
+        "自然与节气"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "昼夜光影",
+        "桌面图标联动"
+      ],
+      "mood": [
+        "幽微沉浸"
+      ]
+    },
+    "archived_paths": [
+      "samples/star_signal_night.wwp.webp",
+      "android/app/src/main/assets/wallpapers/star_signal_night.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:47+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:47+00:00"
+}

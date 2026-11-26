@@ -1,0 +1,33 @@
+# Gradle / Android build artifacts
+android/.gradle/
+android/build/
+android/*/build/
+android/.cxx/
+android/*/.cxx/
+android/local.properties
+android/.idea/
+android/*.iml
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+
+# Keystores & local secrets
+*.jks
+*.keystore
+tools/keys/
+
+# Python
+tools/node_modules/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

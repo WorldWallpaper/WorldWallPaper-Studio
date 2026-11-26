@@ -1,0 +1,161 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-11-25T17:34:14+00:00",
+  "rules": [
+    {
+      "id": "evo_001",
+      "code": "EVO-001",
+      "title": "参考媒介与主体器物直承",
+      "scopes": [
+        "planning",
+        "concept",
+        "implementation"
+      ],
+      "playbook": "reference-fidelity",
+      "tags": [
+        "参考图",
+        "版画",
+        "插画",
+        "主体造型"
+      ],
+      "anti_pattern": "提供了明确艺术参考（如吉田博木版画双帆木船），却套用默认水彩模板或替换成现代钢壳轮渡。",
+      "rule": "有明确参考作品时直接继承参考的媒介肌理、套色秩序与具体器物原型，禁止泛化为万金油画风或现代替代物。",
+      "recipe": "在规划与生图提示词中显式写出参考媒介（如和纸纤维纹、套色刀痕）及主角轮廓结构特征（如双桅帆面比例）。",
+      "source_wallpaper": "last_ferry",
+      "source_quote": "直接用参考素材的风格做规划 / 与参考链接不是很相符，用参考中的那种船",
+      "enabled": true,
+      "hits": 5,
+      "created_at": "2026-11-25T10:15:00+00:00"
+    },
+    {
+      "id": "evo_002",
+      "code": "EVO-002",
+      "title": "固定主体舞台与局部框线重排",
+      "scopes": [
+        "planning",
+        "implementation"
+      ],
+      "playbook": "particle-and-form",
+      "tags": [
+        "webgl_three",
+        "机械与音乐",
+        "page_scroll",
+        "media"
+      ],
+      "anti_pattern": "把所有翻页交互都机械做成整屏横移，导致中心器物（如八音盒）乱跑偏离视觉重心。",
+      "rule": "单体器物/装置类壁纸优先保持主体固定机位，将翻页绑定到局部取景框/光轨重排，将音乐播放绑定到核心部件旋转与粒子散逸。",
+      "recipe": "固定相机与盒体世界坐标，在 wwpPageScroll/wwpStepView 时更新 UI 取景框阵列目标位姿并带阻尼插值过渡。",
+      "source_wallpaper": "music_box",
+      "source_quote": "整个发音盒形状是固定机位的，不要随翻动而动位置，变的是参考链接上的画框…响音乐让发音盒一边旋转一边散发粒子",
+      "enabled": true,
+      "hits": 6,
+      "created_at": "2026-11-25T10:05:00+00:00"
+    },
+    {
+      "id": "evo_003",
+      "code": "EVO-003",
+      "title": "柔和圆角倒角与非空洞弥散粒子背景",
+      "scopes": [
+        "planning",
+        "concept",
+        "implementation"
+      ],
+      "playbook": "concept-art-pitfalls",
+      "tags": [
+        "concept",
+        "粒子",
+        "暗色背景",
+        "layout"
+      ],
+      "anti_pattern": "器物棱角尖锐生硬，暗色背景要么死黑空洞，要么堆砌生硬实体台面与杂乱均匀星空抢戏。",
+      "rule": "器物轮廓采用柔和圆角过渡；暗场背景用主密背疏的同源稀疏弥散微粒雾带铺陈空间（顶部时钟区极简低对比），并让环境粒子与桌面图标柔和碰撞。",
+      "recipe": "主体粒子高密高亮，中下部铺 2 层错开的低明度微粒雾带；开启 layout 时粒子绕流桌面图标外沿，进入隐藏桌面态自动解除图标碰撞。",
+      "source_wallpaper": "music_box",
+      "source_quote": "棱角有点多，太生硬了，往圆角柔和的方向调整，背景不能空洞，要稀疏的弥散粒子，粒子会与图标产生碰撞",
+      "enabled": true,
+      "hits": 7,
+      "created_at": "2026-11-25T10:12:00+00:00"
+    },
+    {
+      "id": "evo_004",
+      "code": "EVO-004",
+      "title": "局部返修严格锁定已确认主体与美术风格",
+      "scopes": [
+        "concept",
+        "implementation"
+      ],
+      "playbook": "concept-art-pitfalls",
+      "tags": [
+        "返修",
+        "保画风",
+        "增量修改"
+      ],
+      "anti_pattern": "用户要求“仅改背景”或“仅改动效，美术风格不变”时，从零重绘或新建空白工程，把原本认可的画风与原画贴图改丢了。",
+      "rule": "二次返修必须复用上一版定稿图或已交付工作树中的原画贴图、色盘与主体结构，仅对用户指定的动效层或背景层做增量重构。",
+      "recipe": "代码返修时直接继承既有 worktree 的 tools/<id>_src 纹理资产，只升级 Shader/分层渲染与交互逻辑，严禁退化为纯程序色块。",
+      "source_wallpaper": "music_box",
+      "source_quote": "八音盒本体造型和风格已认可。这次是局部修改，保留姿态、尺寸、取景与原有质感",
+      "enabled": true,
+      "hits": 6,
+      "created_at": "2026-11-25T10:20:00+00:00"
+    },
+    {
+      "id": "evo_005",
+      "code": "EVO-005",
+      "title": "先用概念图确认保留原画风的卡纸叠层视差",
+      "scopes": [
+        "planning",
+        "implementation",
+        "concept"
+      ],
+      "playbook": "layered-motion-and-scroll",
+      "tags": [
+        "webgl_shader_2d",
+        "webgl_2d_sprite",
+        "page_scroll",
+        "水",
+        "云",
+        "视差",
+        "卡纸",
+        "卡纸叠层",
+        "滑屏视差",
+        "水面流动"
+      ],
+      "anti_pattern": "把动效单调当作整体画风问题，连同主体、配色和纹理一起重做，或让所有水层同步平移，使层间遮挡始终相同。",
+      "rule": "水面等连续介质的动效显得单调时，保留原画的配色、纹理和主体构图，仅在动效层引入卡纸切层般的前后遮挡与差速滑移。先用概念图确认叠层关系及滑屏前后的变化，再实现动效。",
+      "recipe": "沿用定稿素材，把水面拆成几条保留原有纹理的带状层。先画出滑屏前、滑动中和滑动后三个状态，展示各层如何错位掠过，以及哪里被遮住、哪里重新露出。概念图确认后，将各层不同幅度的位移绑定到滑屏进度，检查层间交叠是否持续变化，流动感是否清晰。",
+      "source_wallpaper": "last_ferry",
+      "source_quote": "风格过于单调了，改成卡纸层叠的效果（仅动效，美术风格不变），滑动屏幕的时候，让几个表达“水”的叠层去交叠移动，来表现“流动”这件事。\n\n不知道你理不理解我的想法\n\n先改概念图以确认效果",
+      "enabled": true,
+      "hits": 4,
+      "created_at": "2026-11-25T11:20:00+00:00",
+      "updated_at": "2026-11-25T17:34:14+00:00"
+    }
+  ],
+  "events": [
+    {
+      "id": "a3ad7d2889",
+      "at": "2026-11-25T17:34:14+00:00",
+      "action": "updated",
+      "rule_id": "evo_005",
+      "code": "EVO-005",
+      "title": "先用概念图确认保留原画风的卡纸叠层视差",
+      "playbook": "layered-motion-and-scroll",
+      "wallpaper_id": "last_ferry",
+      "scope": "implementation",
+      "quote": "风格过于单调了，改成卡纸层叠的效果（仅动效，美术风格不变），滑动屏幕的时候，让几个表达“水”的叠层去交叠移动，来表现“流动”这件事。\n\n不知道你理不理解我的想法\n\n先改概念图以确认效果"
+    },
+    {
+      "id": "907c923f46",
+      "at": "2026-11-25T12:54:40+00:00",
+      "action": "updated",
+      "rule_id": "evo_005",
+      "code": "EVO-005",
+      "title": "保留原画风的卡纸叠层视差",
+      "playbook": "layered-motion-and-scroll",
+      "wallpaper_id": "last_ferry",
+      "scope": "implementation",
+      "quote": "风格过于单调了，改成卡纸层叠的效果（仅动效，美术风格不变），滑动屏幕的时候，让几个表达“水”的叠层去交叠移动，来表现“流动”这件事。\n\n不知道你理不理解我的想法"
+    }
+  ]
+}

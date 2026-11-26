@@ -1,0 +1,25 @@
+{
+  "sha": "3137a2a520c26d02315d16ffcee00a808ca6608a674269955e32f5731cbaec20",
+  "mode": "simulator",
+  "run": "2e2d601b24414f1ea73a331b44f8f28c",
+  "images": [
+    "360x800.png",
+    "360x640.png",
+    "600x600.png",
+    "800x360.png"
+  ],
+  "sizes": [
+    "360x800",
+    "360x640",
+    "600x600",
+    "800x360"
+  ],
+  "metrics": {
+    "idle_delta": 1.49,
+    "scroll_delta": 3.9
+  },
+  "device": "桌面 Chrome 模拟器",
+  "detail": "已完成四画幅取景、翻页与暂停恢复检查（翻页变化率 3.90 · 待机变化率 1.49），零脚本报错。",
+  "status": "passed",
+  "at": 1795627867.5610921
+}

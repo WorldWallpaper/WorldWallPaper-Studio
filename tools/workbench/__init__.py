@@ -1,0 +1,1 @@
+"""Project-backed WorldWallpaper studio."""

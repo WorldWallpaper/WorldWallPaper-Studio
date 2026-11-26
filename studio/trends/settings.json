@@ -1,0 +1,13 @@
+{
+  "daily": true,
+  "hour": 8,
+  "sources": [
+    "art",
+    "anime",
+    "esports",
+    "games",
+    "sports"
+  ],
+  "ai": "codex",
+  "limit": 2
+}

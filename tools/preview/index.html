@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>WorldWallpaper · 壁纸预览</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/preview/styles.css">
+    <script type="module" src="/preview/app.mjs"></script>
+</head>
+<body>
+    <header class="topbar">
+        <div class="brand"><span class="brand-mark" aria-hidden="true"></span><div><strong>WorldWallpaper</strong><h1>壁纸预览</h1></div></div>
+        <div class="scene-tools">
+            <select id="scene" aria-label="选择壁纸" disabled><option>正在读取壁纸…</option></select>
+            <button id="reload" disabled>重新载入</button>
+            <button id="shake" hidden>模拟摇动</button>
+            <select id="gravity" aria-label="模拟手机姿态" hidden>
+                <option value="0,1">竖直握持</option>
+                <option value="-0.71,0.71">向左倾斜</option>
+                <option value="0.71,0.71">向右倾斜</option>
+                <option value="0,-1">倒置</option>
+                <option value="0,0">平放</option>
+            </select>
+            <button id="pause" aria-pressed="false" disabled>暂停</button>
+        </div>
+    </header>
+
+    <main class="workbench">
+        <section class="stage" aria-label="手机桌面预览">
+            <div class="stage-toolbar">
+                <label class="viewport-picker">屏幕尺寸
+                    <select id="viewport">
+                        <option value="360x800">360 × 800</option>
+                        <option value="360x640">360 × 640</option>
+                        <option value="600x600">600 × 600</option>
+                        <option value="393x852" selected>393 × 852</option>
+                        <option value="412x915">412 × 915</option>
+                        <option value="800x360">800 × 360</option>
+                    </select>
+                </label>
+                <span id="stage-status" role="status"><i></i><span>正在加载</span></span>
+            </div>
+            <div class="device-area" id="device-area">
+                <div id="device">
+                    <div class="screen" id="screen" tabindex="0" aria-label="模拟桌面">
+                        <iframe id="wallpaper" title="壁纸运行画面" sandbox="allow-scripts" tabindex="-1"></iframe>
+                        <div class="cover" id="cover" hidden></div>
+                        <div class="launcher" id="launcher">
+                            <div class="status-bar" aria-hidden="true"><span id="clock">18:15</span><span class="status-indicators">▮▮▮ <b></b></span></div>
+                            <div class="page-track" id="page-track"></div>
+                            <div class="device-dots" id="device-dots" aria-hidden="true"></div>
+                            <div class="home-bar" aria-hidden="true"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="stage-footer" id="gesture-help">拖动手机屏幕翻页，点击空白处与壁纸互动</div>
+        </section>
+
+        <aside class="console" aria-label="模拟控制台">
+            <nav class="tabs" aria-label="控制台面板">
+                <button data-panel="desktop" aria-controls="desktop" aria-pressed="true">桌面</button>
+                <button data-panel="context" aria-controls="context" aria-pressed="false">情境</button>
+                <button data-panel="events" aria-controls="events" aria-pressed="false">事件<span id="error-count" hidden></span></button>
+            </nav>
+
+            <section class="panel" id="desktop">
+                <section class="control-block">
+                    <h2>交互模式</h2>
+                    <div class="segmented" aria-label="交互模式">
+                        <button data-mode="home" aria-pressed="true">桌面</button>
+                        <button data-mode="edit" aria-pressed="false">编辑图标</button>
+                        <button data-mode="inspect" aria-pressed="false">隐藏桌面</button>
+                    </div>
+                </section>
+                <section class="control-block" id="page-controls">
+                    <div class="block-heading"><h2>桌面翻页</h2><output id="page-number">1 / 3</output></div>
+                    <div class="page-selector" id="page-selector">
+                        <button id="prev" aria-label="上一屏">←</button>
+                        <div id="pages" class="segmented" aria-label="选择桌面屏幕"></div>
+                        <button id="next" aria-label="下一屏">→</button>
+                    </div>
+                </section>
+                <section class="control-block">
+                    <div class="block-heading"><h2>图标布局</h2><output id="icon-count"></output></div>
+                    <div class="field" id="preset-controls">
+                        <label for="preset">当前屏预设</label>
+                        <div class="inline-control"><select id="preset"><option value="stairs">阶梯</option><option value="grid">网格</option><option value="empty">空白</option></select><button id="apply-preset">应用</button></div>
+                    </div>
+                    <label class="switch-row"><span>发送图标位置</span><input type="checkbox" id="layout" checked></label>
+                    <label class="switch-row"><span>显示碰撞框</span><input type="checkbox" id="hitboxes"></label>
+                </section>
+                <section class="control-block" id="edit-controls" hidden>
+                    <div class="block-heading"><h2>图标编辑</h2><output id="selected-icon">未选中</output></div>
+                    <div class="field"><label for="app-choice">放置图标</label><select id="app-choice"></select></div>
+                    <div class="edit-actions">
+                        <button id="icon-prev">移至上一屏</button><button id="icon-next">移至下一屏</button><button id="remove-icon" class="remove">删除</button>
+                    </div>
+                </section>
+            </section>
+
+            <section class="panel" id="context" hidden>
+                <section class="control-block">
+                    <div class="block-heading"><h2>时间</h2><output id="hour-value" for="hour"></output></div>
+                    <input type="range" id="hour" aria-label="模拟时间" min="0" max="1439" step="1" value="1095">
+                    <div class="presets">
+                        <button data-hour="384">黎明</button><button data-hour="720">正午</button><button data-hour="1095">黄昏</button><button data-hour="1320">深夜</button>
+                    </div>
+                </section>
+                <section class="control-block">
+                    <h2>手机倾斜</h2>
+                    <label for="roll">左右倾角 <output id="roll-value">0°</output></label>
+                    <input type="range" id="roll" min="-35" max="35" value="0">
+                    <label for="pitch">前后倾角 <output id="pitch-value">0°</output></label>
+                    <input type="range" id="pitch" min="-30" max="30" value="0">
+                </section>
+                <section class="control-block">
+                    <h2>音乐</h2>
+                    <label class="switch-row"><span>模拟播放</span><input type="checkbox" id="playing"></label>
+                    <div class="field"><label for="bpm">节拍</label><div class="inline-control"><input id="bpm" type="number" min="40" max="240" value="112"><span class="unit">BPM</span></div></div>
+                    <div class="field"><label for="accent">音乐主色</label><input id="accent" type="color" value="#38bdf8"></div>
+                </section>
+                <section class="control-block">
+                    <h2>天气</h2>
+                    <div class="field"><label for="weather">天气类型</label><select id="weather"><option value="off">关闭</option><option value="clear">晴天</option><option value="cloudy">多云</option><option value="rain">下雨</option><option value="storm">雷雨</option><option value="snow">下雪</option><option value="fog">雾</option></select></div>
+                    <div class="field"><label for="intensity">强度</label><div class="inline-control"><input type="range" id="intensity" min="0" max="100" value="65"><output id="intensity-value" for="intensity">65%</output></div></div>
+                    <div class="field"><label for="temperature">气温</label><div class="inline-control"><input type="number" id="temperature" min="-60" max="60" value="22"><span class="unit">°C</span></div></div>
+                    <div class="field"><label for="wind">风速</label><div class="inline-control"><input type="number" id="wind" min="0" max="100" value="2"><span class="unit">m/s</span></div></div>
+                </section>
+                <section class="control-block">
+                    <h2>预警</h2>
+                    <div class="field"><label for="alert">预警级别</label><select id="alert"><option value="none">无</option><option value="blue">蓝色</option><option value="yellow">黄色</option><option value="orange">橙色</option><option value="red">红色</option></select></div>
+                </section>
+            </section>
+
+            <section class="panel" id="events" hidden>
+                <section class="control-block">
+                    <div class="block-heading"><h2>桥接事件</h2><button id="clear-log">清空</button></div>
+                    <ol class="event-log" id="event-log"></ol>
+                </section>
+                <section class="control-block">
+                    <h2>已注册回调</h2>
+                    <ul class="hook-list" id="hooks"></ul>
+                </section>
+                <details class="control-block">
+                    <summary>当前情境 JSON</summary>
+                    <pre id="context-json"></pre>
+                </details>
+            </section>
+            <div class="console-footer"><span id="scene-meta"></span><span id="scene-type"></span></div>
+        </aside>
+    </main>
+</body>
+</html>

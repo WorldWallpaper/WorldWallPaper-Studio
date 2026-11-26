@@ -1,0 +1,10 @@
+{
+  "sha": "8fba87babefa419b8670d4be39ff041e282396637a359ea2f9ab84333d79cf7b",
+  "mode": "device",
+  "run": "ac0575add8e34dfaa86c2aa4ff63fd95",
+  "images": [],
+  "sizes": [],
+  "status": "failed",
+  "detail": "cp: bad '/sdcard/Download/wwp-stage-34d2e8f52ecd44da822427a3775e0079.webp': Permission denied",
+  "at": 1795602260.7524135
+}

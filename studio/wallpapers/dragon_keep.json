@@ -1,0 +1,145 @@
+{
+  "schema_version": 2,
+  "id": "dragon_keep",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "龙踞王城 · 高斯泼溅",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_splat",
+    "scene_type": "webgl_shader",
+    "art_style": "微缩体素像素",
+    "category": "奇幻微缩建筑",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "gyro"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "奇幻恢弘",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "龙踞王城 · 高斯泼溅",
+    "subtitle": "3D 像素高斯泼溅 · 云台式凝视 · 躯干滞后跟随 + 超限才迈步 · 陀螺仪重力站稳",
+    "composition": "龙踞王城 · 高斯泼溅 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "3D 像素高斯泼溅 · 云台式凝视 · 躯干滞后跟随 + 超限才迈步 · 陀螺仪重力站稳",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "ca50abc965da3d73ecafa7e0a4b6311a2757489ecf28a18e637952bbbadb866b",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "d7d2efc6efcec1fab9a1c41e3a9a834c94fd5feb24e387b9f224c9a2a87b267a",
+    "path": "@repo/samples/dragon_keep.wwp.webp",
+    "size_bytes": 845860,
+    "verified": true,
+    "manifest": {
+      "id": "dragon-keep-splat-01",
+      "name": "龙踞王城 · 高斯泼溅",
+      "subtitle": "3D 像素高斯泼溅 · 云台式凝视 · 躯干滞后跟随 + 超限才迈步 · 陀螺仪重力站稳",
+      "author": "WorldWallpaper Studio",
+      "version": "1.3.0",
+      "scene_type": "webgl_shader",
+      "camera_mode": "orbit",
+      "capabilities": [
+        "gyro"
+      ],
+      "triangles": 31000,
+      "draw_calls": 4,
+      "vram_mb": 14.0,
+      "max_fps": 60,
+      "idle_fps": 30
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "微缩体素像素"
+      ],
+      "subject": [
+        "奇幻微缩建筑"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "陀螺仪视差"
+      ],
+      "mood": [
+        "奇幻恢弘"
+      ]
+    },
+    "archived_paths": [
+      "samples/dragon_keep.wwp.webp",
+      "android/app/src/main/assets/wallpapers/dragon_keep.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:47+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:47+00:00"
+}

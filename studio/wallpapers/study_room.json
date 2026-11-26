@@ -1,0 +1,155 @@
+{
+  "schema_version": 2,
+  "id": "study_room",
+  "version": 1,
+  "stage": "archived",
+  "origin": {
+    "kind": "existing",
+    "idea": "窗边自习室",
+    "trend_id": ""
+  },
+  "attributes": {
+    "render_stack": "webgl_2d_sprite",
+    "scene_type": "webgl_shader",
+    "art_style": "手绘水彩插画",
+    "category": "书房与陪伴",
+    "interaction_mode": "tap_and_inspect",
+    "capabilities": [
+      "time",
+      "weather",
+      "media",
+      "alert"
+    ],
+    "target_aspects": [
+      "9:20",
+      "9:16",
+      "1:1"
+    ],
+    "mood": "安静治愈",
+    "requires_action_image": false
+  },
+  "plan": {
+    "title": "窗边自习室",
+    "subtitle": "樱花窗下的写字时光 · 昼夜、天气与音乐联动",
+    "composition": "窗边自习室 已发布成品，支持竖屏与多比例自适应桌面展示。",
+    "motion": "樱花窗下的写字时光 · 昼夜、天气与音乐联动",
+    "storyboard": "",
+    "linkages": [],
+    "references": []
+  },
+  "plan_digest": "c22683a070c32b6d67f6f3080e0af4305727d623f89ad7cd7a6d612d7aae2900",
+  "concepts": [],
+  "jobs": {
+    "draft": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "concept": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    },
+    "build": {
+      "id": "",
+      "status": "idle",
+      "detail": "",
+      "at": ""
+    }
+  },
+  "delivery": {
+    "sha": "a31a89f4c763c0a800a5fdfab592092121a2cc55fbb765df8ae406eeb9b8226f",
+    "path": "@repo/samples/study_room.wwp.webp",
+    "size_bytes": 298308,
+    "verified": true,
+    "manifest": {
+      "id": "study-room-lofi-01",
+      "name": "窗边自习室",
+      "subtitle": "樱花窗下的写字时光 · 昼夜、天气与音乐联动",
+      "author": "WorldWallpaper Studio",
+      "version": "4.5.0",
+      "scene_type": "webgl_shader",
+      "camera_mode": "static",
+      "capabilities": [
+        "time",
+        "weather",
+        "media",
+        "music_spectrum",
+        "alert"
+      ],
+      "triangles": 0,
+      "draw_calls": 22,
+      "vram_mb": 20.0,
+      "max_fps": 24,
+      "idle_fps": 1
+    },
+    "manual_override": {
+      "status": "",
+      "note": "",
+      "at": ""
+    }
+  },
+  "catalog": {
+    "confirmed": true,
+    "supported_aspects": [
+      {
+        "id": "9:20",
+        "label": "全面屏竖屏 (9:19.5 ~ 9:21)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "9:16",
+        "label": "标准竖屏 (9:16)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "1:1",
+        "label": "折叠屏方屏 (1:1 ~ 4:3)",
+        "enabled": true,
+        "verified": false
+      },
+      {
+        "id": "16:9",
+        "label": "平板横屏 (16:9 ~ 20:9)",
+        "enabled": false,
+        "verified": false
+      }
+    ],
+    "aspect_note": "主取景按竖屏设计，已适配 9:20 / 9:16 / 1:1 画幅自适应裁切与安全区避让。",
+    "tags": {
+      "style": [
+        "手绘水彩插画"
+      ],
+      "subject": [
+        "书房与陪伴"
+      ],
+      "features": [
+        "桌面点按 + 隐藏桌面手势互动",
+        "昼夜光影",
+        "实时天气",
+        "音乐律动",
+        "灾害预警"
+      ],
+      "mood": [
+        "安静治愈"
+      ]
+    },
+    "archived_paths": [
+      "samples/study_room.wwp.webp",
+      "android/app/src/main/assets/wallpapers/study_room.wwp.webp"
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-11-25T03:13:47+00:00",
+      "action": "migrated",
+      "version": 1,
+      "note": "从已有样本库迁移入库"
+    }
+  ],
+  "updated": "2026-11-25T03:13:47+00:00"
+}
