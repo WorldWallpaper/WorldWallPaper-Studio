@@ -1,0 +1,70 @@
+{
+  "planPath": "docs/FRONTEND_STATE_LAYER_PLAN.md",
+  "evidencePath": "docs/workbench/state-layer-evidence.json",
+  "scope": "tools/workbench-web 与 tools/package.json（依赖声明）；未改后端 Python、tools/preview 与 studio 数据契约",
+  "reviews": {
+    "planLayer": {
+      "passedRound": 3,
+      "note": "方案层第 3 轮通过（按交付委托口径记录）"
+    },
+    "implementationLayer": {
+      "passedRound": 3,
+      "note": "实现层第 3 轮通过（按交付委托口径记录）；第 1/2 轮评审的 10 项问题已在第 2/3 轮逐条修复并复核"
+    }
+  },
+  "gates": {
+    "typecheck": {
+      "command": "bun tools/node_modules/typescript/bin/tsc --noEmit -p tools/workbench-web/tsconfig.json",
+      "result": "pass",
+      "exitCode": 0,
+      "note": "需先在 tools/ 下 npm install（@tanstack/react-query ^5.108.7、zustand ^5.1.0，见 tools/package.json 与 tools/package-lock.json）；node_modules 为 gitignored 目录，未装依赖时复跑会出现 TS2307/TS7006，属环境缺包而非代码错误"
+    },
+    "build": {
+      "command": "bun run --cwd tools build",
+      "result": "pass",
+      "exitCode": 0,
+      "note": "vite 构建通过（1723 modules），产物输出 tools/workbench/dist，git 状态含新 hash assets（index-DPhRfsUE.css、index-f6f7rX1_.js）与 index.html 更新，旧 hash 文件（index-DB5FAyEh.css、index-a9ngNe-O.js）已删，须随提交一并入仓"
+    },
+    "browser": {
+      "command": "PYTHON=<repo>/.venv/bin/python bun /tmp/wwp-e2e-cdp/test_workbench_browser_cdp.cjs (CDP: Windows Chrome 158 via connectOverCDP http://127.0.0.1:9223)",
+      "result": "blocked-external-model",
+      "exitCode": 1,
+      "note": "2026-12-14 复跑结论：① 浏览器链路已通——WSL 无 Linux Chrome（/opt/google/chrome 不存在、which google-chrome 为空），改用 Windows Chrome（C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe，158.0.8127.108）以 --remote-debugging-port=9223 拉起，Linux 侧 bun+Playwright 用 connectOverCDP 接入；页面可打开 #chat、落地对话页、填入并发出首条消息。② 首轮对话长时间卡在“发送中/排队”，根因在本机模型端点不可用：~/.codex/config.toml 指向 https://sub.omniai.cc/v1（model gpt-6.3-astra），Python 侧 GET /v1/models 与 POST /v1/responses 均返回 HTTP 403（error code 1010），Node 直连同一端点 20s 超时无响应。故 agent_gateway/prompt 的首轮 LLM 回合无法完成，脚本第二步点击超时，完整 E2E（规划确认→概念图→实施→定稿）未执行；与本次前端改动无关。③ sidecar 侧探针：新实例（WWP_AGENT_SIDECAR_PORT=9323/9324）健康检查 ok=true，假模型 WWP_AGENT_FAKE_MODEL=1 亦可达，但单实例串行会话建立耗时长（>50s 未 settle），未据此宣称通过。复跑条件：修复 ~/.codex 模型凭据/端点（或配置可用 WWP_AGENT_MODEL）后，PYTHON=<repo>/.venv/bin/python bun tools/test_workbench_browser.cjs（或 CDP 副本）。"
+    }
+  },
+  "browserAccepted": false,
+  "changedFiles": [
+    "tools/package.json",
+    "tools/package-lock.json",
+    "tools/workbench-web/src/App.tsx",
+    "tools/workbench-web/src/main.tsx",
+    "tools/workbench-web/src/lib/client.ts",
+    "tools/workbench-web/src/lib/router.ts",
+    "tools/workbench-web/src/lib/query.ts",
+    "tools/workbench-web/src/lib/stores/ui.ts",
+    "tools/workbench-web/src/lib/stores/chat.ts",
+    "tools/workbench-web/src/lib/stores/draftStorage.ts",
+    "tools/workbench-web/src/views/ChatViewTypes.ts",
+    "tools/workbench-web/src/views/ChatView.tsx",
+    "tools/workbench-web/src/views/PipelineDetailView.tsx",
+    "tools/workbench-web/src/views/PipelineHubView.tsx",
+    "tools/workbench-web/src/views/CatalogView.tsx",
+    "tools/workbench-web/src/views/TrendsView.tsx",
+    "tools/workbench-web/src/views/SkillsView.tsx",
+    "tools/workbench-web/src/components/ConfirmCard.tsx",
+    "tools/workbench/dist/index.html",
+    "tools/workbench/dist/assets/index-DPhRfsUE.css",
+    "tools/workbench/dist/assets/index-f6f7rX1_.js"
+  ],
+  "deletedFiles": [
+    "tools/workbench/dist/assets/index-DB5FAyEh.css",
+    "tools/workbench/dist/assets/index-a9ngNe-O.js"
+  ],
+  "notes": [
+    "阶段对应：0 typecheck 脚本；1 lib/router.ts 类型化 hash 路由 + 全部 navigate/href 改 buildHash（旧深链语义逐字冻结）；2 TanStack Query 地基 + client.ts fetchSession 单例/Error.status/403 双条件清缓存 + QueryClientProvider；3 Hub/Catalog/Trends/Skills 只读列表接 Query 并删 refreshTick/notify prop；4 ChatView+PipelineDetailView+ConfirmCard 统一详情读路径（adoptDetail、useLiveDetail 指纹 structuralSharing、派生 effect 三副作用、删双写环）；5 写路径收口 + refreshTick 删尽；6 Zustand ui/chat 二字段 store + draftStorage 抽取（LS 键名格式不变）；7 rg 门禁（refreshTick 0 命中、views/components 内 studioGet/studioPost 仅 ChatView 发送与 reconcile 两处计划内例外、setInterval 仅 1s 等待秒数一处）",
+    "回滚：按阶段逆序 revert 对应提交（含 dist 与 lockfile），无后端/数据格式/LS 键变更，无数据迁移回滚",
+    "未验项：浏览器 E2E、预览单驱动 10 秒节拍计数、step 三路手查、畸形 % 深链手查、顶栏刷新 skillOne 重灌冲编辑——本机环境缺失未执行，须在验收环境补跑",
+    "studio/evolution/journal.json 与 studio/trends/feed.json 的改动非本轮产生（工作区既存），未纳入 changedFiles",
+    "浏览器验收补充（2026-12-14）：Windows Chrome 经 CDP 已实测连通（页面打开/落地/首条发送均完成）；完整 E2E 因本机模型端点 403/超时未跑完，定性为外部依赖不可用，非前端回归。方法细节见 .agents/skills/wsl-borrow-windows-env/SKILL.md。"
+  ]
+}

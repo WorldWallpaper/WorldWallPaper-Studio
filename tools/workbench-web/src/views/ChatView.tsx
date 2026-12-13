@@ -14,7 +14,27 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import { studioGet, studioPost, type ChatScope, type ConversationSummary, type QuestionRequest, type StageKey, type WorkspaceInfo, type WpDetail, type WpSummary } from "@/lib/client";
+import { useQueryClient } from "@tanstack/react-query";
+import { studioGet, studioPost, type ChatScope, type ConversationSummary, type QuestionRequest, type StageKey, type WpDetail, type WpSummary } from "@/lib/client"; // studioGet/studioPost retained only for the two plan-sanctioned imperative sites (dispatchTurn send, reconcileTurn read).
+import { buildHash } from "@/lib/router";
+import {
+  adoptDetail,
+  fetchAndAdoptDetail,
+  fetchConversation,
+  fetchConversationsList,
+  postJson,
+  queryKeys,
+  setDetailPreviewOpen,
+  useConversationQuery,
+  useConversationsQuery,
+  useLiveDetail,
+  usePipelineListQuery,
+  useSkillsListQuery,
+  useWorkspaceQuery,
+} from "@/lib/query";
+import { commitTurnsToStore, useChatStore, writeDraftToStore } from "@/lib/stores/chat";
+import { bucketOf, confirmKeyFor, draftKeyFor, outboxKeyFor, qeditKeyFor, readDraftKey, readOutbox, writeDraftKey, writeOutbox } from "@/lib/stores/draftStorage";
+import { notify } from "@/lib/stores/ui";
 import { encodeChatAttachment, isCoarsePointer, isImeComposing, motionOK, resolveMedia, scrollContainerTo, shortDate, shortTime } from "@/lib/helpers";
 import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
 import { cn } from "@/lib/helpers";
@@ -48,24 +68,7 @@ interface GatewayPromptResult {
 // Local (client-only) turn state machine. `done`/`partial` turns are removed
 // and replaced by the adopted server rows (§5.3 explicit consumption); the
 // remaining statuses render as local bubbles in the timeline tail.
-type TurnStatus = "sending" | "awaiting" | "queued" | "queued-paused" | "done" | "failed" | "partial" | "stopped" | "unknown";
-
-interface LocalTurn {
-  localId: string;
-  clientRequestId: string;
-  text: string;
-  skillRefs: string[];
-  attachments: any[];
-  convId: string | null;
-  workId: string;
-  at: number;
-  status: TurnStatus;
-  error?: string;
-  unknownNote?: string;
-  answerPresent?: boolean;
-  questionId?: string;
-  fromServerQueue?: boolean;
-}
+import type { LocalTurn, TurnStatus } from "@/views/ChatViewTypes";
 
 function newLocalId(): string {
   try {
@@ -73,61 +76,6 @@ function newLocalId(): string {
     if (c?.randomUUID) return c.randomUUID();
   } catch {}
   return `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-}
-
-const bucketOf = (convId?: string | null) => convId || "pending";
-const draftKeyFor = (convId?: string | null) => `wwp-draft:${bucketOf(convId)}`;
-const outboxKeyFor = (convId?: string | null) => `wwp-outbox:${bucketOf(convId)}`;
-
-function readDraftKey(convId?: string | null): string {
-  try {
-    return localStorage.getItem(draftKeyFor(convId)) || "";
-  } catch {
-    return "";
-  }
-}
-
-function writeDraftKey(convId: string | null | undefined, text: string): void {
-  try {
-    if (text) localStorage.setItem(draftKeyFor(convId), text);
-    else localStorage.removeItem(draftKeyFor(convId));
-  } catch {}
-}
-
-/** §10.2 one-time migration of the legacy global `wwp-draft` key. */
-function migrateLegacyDraft(): void {
-  try {
-    const legacy = localStorage.getItem("wwp-draft");
-    if (legacy == null) return;
-    if (!localStorage.getItem(draftKeyFor(null))) localStorage.setItem(draftKeyFor(null), legacy);
-    localStorage.removeItem("wwp-draft");
-  } catch {}
-}
-
-function readOutbox(key: string): LocalTurn[] {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    if (!Array.isArray(arr)) return [];
-    return arr.filter((t) => t && typeof t === "object" && t.localId && typeof t.text === "string");
-  } catch {
-    return [];
-  }
-}
-
-function writeOutbox(key: string, turns: LocalTurn[]): void {
-  try {
-    const keep = turns.filter((t) => !["done", "partial"].includes(t.status));
-    // §14.2-R7: cap 50/conversation, dropping the oldest unknown/stopped first.
-    let capped = keep;
-    if (capped.length > 50) {
-      capped = capped.filter((t) => !["unknown", "stopped"].includes(t.status));
-      if (capped.length > 50) capped = capped.slice(capped.length - 50);
-    }
-    if (capped.length) localStorage.setItem(key, JSON.stringify(capped));
-    else localStorage.removeItem(key);
-  } catch {}
 }
 
 const normalizeMsgText = (v: any) => String(v ?? "").trim();
@@ -147,47 +95,41 @@ function findServerUserIndex(messages: any[], text: string): number {
 export function ChatView({
   wid,
   navigate,
-  notify,
-  refreshTick,
   prefill,
-  stageHint,
   skillHint,
   onConsumePrefill,
 }: {
   wid?: string;
+  /** Receives buildHash(...) output (with "#"). */
   navigate: (hash: string) => void;
-  notify: (msg: string) => void;
-  refreshTick: number;
   prefill?: string;
-  stageHint?: StageKey;
   skillHint?: string;
   onConsumePrefill?: () => void;
 }) {
-  const [works, setWorks] = useState<WpSummary[]>([]);
-  const [worksLoaded, setWorksLoaded] = useState(false);
-  const [workspace, setWorkspace] = useState<WorkspaceInfo | null>(null);
-  const [view, setView] = useState<WpDetail | null>(null);
+  const queryClient = useQueryClient();
+  const worksQuery = usePipelineListQuery();
+  const works: WpSummary[] = worksQuery.data?.items || [];
+  const workspaceQuery = useWorkspaceQuery();
+  const workspace = workspaceQuery.data ?? null;
+  const conversationsQuery = useConversationsQuery();
+  const conversations: ConversationSummary[] = conversationsQuery.data?.items || [];
+  const skillsQuery = useSkillsListQuery();
+  const skills: any[] = skillsQuery.data || [];
   const [activeWid, setActiveWid] = useState<string>("");
-  const [conversations, setConversations] = useState<ConversationSummary[]>([]);
   const [convMessages, setConvMessages] = useState<any[]>([]);
   const [sendError, setSendError] = useState<string>("");
   const [convId, setConvId] = useState<string>("");
-  // §10.2: draft starts from the pending bucket (migrated from the legacy key).
-  const [draft, setDraft] = useState<string>(() => {
-    migrateLegacyDraft();
-    return readDraftKey(null);
-  });
-  // §3 state machine: local bubbles (optimistic/queued/failed/unknown/stopped).
-  const [localTurns, setLocalTurns] = useState<LocalTurn[]>([]);
+  // Draft + local bubbles are true-value state in the chat store (plan §4.4a):
+  // they carry per-bucket localStorage recovery, so single-residue == LS re-read.
+  const draft = useChatStore((st) => st.draft);
+  const localTurns = useChatStore((st) => st.localTurns);
   const [stopWaitPending, setStopWaitPending] = useState(false);
   const [stopTaskConfirm, setStopTaskConfirm] = useState(false);
   const [stopErr, setStopErr] = useState("");
   const [weakHint, setWeakHint] = useState("");
   const [skipFlash, setSkipFlash] = useState(false);
   const [urlUndo, setUrlUndo] = useState<{ index: number; url: string } | null>(null);
-  const [pollErr, setPollErr] = useState(false);
   const [nowTick, setNowTick] = useState(() => Date.now());
-  const [placeholderSteps, setPlaceholderSteps] = useState<{ n: number; text: string } | null>(null);
   const [partialErrors, setPartialErrors] = useState<Record<string, string>>({});
   const [partialSynthetic, setPartialSynthetic] = useState<any[]>([]);
   // I-3/R1: approve-plan/approve-concept/revise are persisted by the server
@@ -214,7 +156,6 @@ export function ChatView({
   const [includeArchived, setIncludeArchived] = useState(false);
   const [recentWorks, setRecentWorks] = useState<string[]>([]);
   const [skillRefs, setSkillRefs] = useState<string[]>([]);
-  const [skills, setSkills] = useState<any[]>([]);
   const [attachments, setAttachments] = useState<any[]>([]);
   const [queueEdit, setQueueEdit] = useState<Record<string, string>>({});
   const [activeQuestion, setActiveQuestion] = useState<{
@@ -234,14 +175,26 @@ export function ChatView({
   const confirmDockRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const composingRef = useRef(false);
-  const viewSeqRef = useRef(0);
   const convSeqRef = useRef(0);
   const convIdRef = useRef("");
   const activeWidRef = useRef("");
-  const workspaceRef = useRef<WorkspaceInfo | null>(null);
-  const draftRef = useRef(draft);
-  const localTurnsRef = useRef<LocalTurn[]>([]);
+  const workspaceRef = useRef<typeof workspace>(null);
   const activeQuestionRef = useRef<typeof activeQuestion>(null);
+  // Live detail: single query shared with the embedded PipelineDetailView.
+  const liveDetail = useLiveDetail(activeWid);
+  const view: WpDetail | null = liveDetail.data ?? null;
+  const pollErr = liveDetail.failureCount > 0;
+  const placeholderSteps = useMemo<{ n: number; text: string } | null>(() => {
+    let best: { n: number; text: string } | null = null;
+    for (const th of view?.record.threads || []) {
+      for (const m of th.messages || []) {
+        if (m.status === "running" && (m.steps || []).length) {
+          best = { n: m.steps.length, text: m.steps[m.steps.length - 1].text || "" };
+        }
+      }
+    }
+    return best;
+  }, [view]);
   const stickBottomRef = useRef(true);
   const abortRef = useRef<Map<string, AbortController>>(new Map());
   const dispatchedIdsRef = useRef<Set<string>>(new Set());
@@ -251,16 +204,22 @@ export function ChatView({
   const qSubmitRef = useRef<(() => void) | null>(null);
   const animLockRef = useRef(false);
   const animTimerRef = useRef<number | undefined>(undefined);
-  const lastFingerprintRef = useRef("");
-  const lastPollForRef = useRef("");
   const prevLastRowRef = useRef("");
   const lastPrefillRef = useRef<string | undefined>(undefined);
   const qeditTimersRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => { convIdRef.current = convId; }, [convId]);
   useEffect(() => { workspaceRef.current = workspace; }, [workspace]);
-  useEffect(() => { draftRef.current = draft; }, [draft]);
   useEffect(() => { activeQuestionRef.current = activeQuestion; }, [activeQuestion]);
+  useEffect(() => { setDetailPreviewOpen(showPreview); }, [showPreview]);
+  useEffect(() => {
+    return () => setDetailPreviewOpen(false);
+  }, []);
+  // Surface background detail fetch failures (plan §4.3 pollErr banner uses failureCount).
+  useEffect(() => {
+    if (liveDetail.isError && liveDetail.error) notify((liveDetail.error as Error).message);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [liveDetail.isError]);
   useEffect(() => { stickBottomRef.current = stickBottom; }, [stickBottom]);
 
   const currentBucket = useCallback(() => bucketOf(convIdRef.current), []);
@@ -270,21 +229,17 @@ export function ChatView({
     setActiveWid(id);
   }
 
-  /** §10.2 single draft entry point: state + per-conversation LS key. */
+  /** §10.2 single draft entry point: store + per-conversation LS key. */
   const writeDraft = useCallback((text: string, _source: "typing" | "history" | "insert-ref" | "enhance" | "restore-queue" | "prefill" = "typing") => {
-    setDraft(text);
-    draftRef.current = text;
-    writeDraftKey(convIdRef.current || null, text);
+    writeDraftToStore(text, convIdRef.current || null);
   }, []);
 
   function commitTurns(next: LocalTurn[], bucketKey?: string) {
-    localTurnsRef.current = next;
-    setLocalTurns(next);
-    writeOutbox(bucketKey || outboxKeyFor(convIdRef.current || null), next);
+    commitTurnsToStore(next, bucketKey || outboxKeyFor(convIdRef.current || null));
   }
 
   function restoreOutboxFor(cid: string | null) {
-    const restored = readOutbox(outboxKeyFor(cid)).map((t) => {
+    const restored = readOutbox<LocalTurn>(outboxKeyFor(cid)).map((t) => {
       if (t.status === "sending" || t.status === "awaiting") {
         return { ...t, status: "unknown" as TurnStatus, unknownNote: "上次发送结果未确认（刷新中断）" };
       }
@@ -310,103 +265,85 @@ export function ChatView({
     if (ae?.closest?.("[data-question-card],[data-confirm-card]")) focusComposerEnd();
   }, [focusComposerEnd]);
 
-  const loadWorks = useCallback(async () => {
+  const loadConversations = useCallback(async (): Promise<ConversationSummary[]> => {
     try {
-      const res = await studioGet<{ items: WpSummary[] }>("pipeline/list");
-      setWorks(res.items);
-    } catch (e: any) {
-      notify(e.message);
-    } finally {
-      setWorksLoaded(true);
-    }
-  }, [notify]);
-
-  const loadConversations = useCallback(async () => {
-    try {
-      const res = await studioGet<{ items: ConversationSummary[] }>("pipeline/conversations");
-      setConversations(res.items || []);
+      const res = await queryClient.fetchQuery({
+        queryKey: queryKeys.conversations,
+        queryFn: () => fetchConversationsList(),
+        staleTime: 0,
+      });
       return res.items || [];
     } catch {
-      return [] as ConversationSummary[];
-    }
-  }, []);
-
-  const refreshConvMessages = useCallback(async (cid?: string) => {
-    const target = cid ?? convIdRef.current;
-    if (!target) return;
-    const seq = ++convSeqRef.current;
-    try {
-      const conv = await studioGet<any>(`pipeline/conversation?id=${encodeURIComponent(target)}`);
-      if (seq !== convSeqRef.current) return;
-      if (convIdRef.current && convIdRef.current !== target) return;
-      if (conv?.id && conv.id !== target) return;
-      const messages = Array.isArray(conv?.messages) ? conv.messages : [];
-      setConvMessages(messages);
-      setPartialSynthetic((prev) =>
-        prev.filter((s) => !messages.some((m: any) => m?.role === "assistant" && String(m.content) === String(s.content)))
-      );
-      // §4.5/§5.5: server-confirmed local bubbles (failed-after-race /
-      // unknown / stopped) are consumed silently on refresh.
-      const droppable = localTurnsRef.current.filter((t) => ["failed", "unknown", "stopped"].includes(t.status));
-      if (droppable.length) {
-        const dropIds = new Set(
-          droppable.filter((t) => findServerUserIndex(messages, t.text) >= 0).map((t) => t.localId)
-        );
-        if (dropIds.size) {
-          commitTurns(localTurnsRef.current.filter((t) => !dropIds.has(t.localId)), outboxKeyFor(target));
-        }
-      }
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const m = messages[i];
-        if (m?.role === "assistant" && m?.question_request) {
-          const hasLaterUser = messages.slice(i + 1).some((x: any) => x?.role === "user");
-          if (!hasLaterUser && !activeQuestionRef.current) {
-            setActiveQuestion({ question: m.question_request as QuestionRequest, state: "active" });
-          }
-          break;
-        }
-      }
-    } catch {
-      // Keep existing messages; the next successful turn resyncs from the
-      // gateway response's conversation payload.
+      return conversationsQuery.data?.items || ([] as ConversationSummary[]);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [queryClient]);
+
+  // Derived effect (plan §4.1 rule 3 / B4): when the current conversation
+  // query data changes, consume partial synthetics, drop server-confirmed
+  // local bubbles, and rebuild the active question card — in original order.
+  // Reactive subscription (plan §4.1 rule 3): fetchQuery/setQueryData writes
+  // to ['conversation', convId] rerender this component and retrigger the
+  // derived effect below — a getQueryData() snapshot would not.
+  const conversationQuery = useConversationQuery(convId);
+  const convDataForEffect = conversationQuery.data;
+  const convMessagesForEffect = Array.isArray(convDataForEffect?.messages) ? convDataForEffect.messages : null;
+  const prevConvMessagesRef = useRef<any[] | null>(null);
+  useEffect(() => {
+    if (!convId || !convMessagesForEffect) return;
+    if (prevConvMessagesRef.current === convMessagesForEffect) return;
+    prevConvMessagesRef.current = convMessagesForEffect;
+    const messages = convMessagesForEffect;
+    setConvMessages(messages);
+    setPartialSynthetic((prev) =>
+      prev.filter((syn) => !messages.some((m: any) => m?.role === "assistant" && String(m.content) === String(syn.content)))
+    );
+    const currentTurns = useChatStore.getState().localTurns;
+    const droppable = currentTurns.filter((t) => ["failed", "unknown", "stopped"].includes(t.status));
+    if (droppable.length) {
+      const dropIds = new Set(
+        droppable.filter((t) => findServerUserIndex(messages, t.text) >= 0).map((t) => t.localId)
+      );
+      if (dropIds.size) {
+        commitTurns(currentTurns.filter((t) => !dropIds.has(t.localId)), outboxKeyFor(convId));
+      }
+    }
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (m?.role === "assistant" && m?.question_request) {
+        const hasLaterUser = messages.slice(i + 1).some((x: any) => x?.role === "user");
+        if (!hasLaterUser && !activeQuestionRef.current) {
+          setActiveQuestion({ question: m.question_request as QuestionRequest, state: "active" });
+        }
+        break;
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [convId, convMessagesForEffect]);
 
   const loadView = useCallback(
     async (targetWid: string) => {
       setActiveQuestion(null);
       if (!targetWid) {
-        setView(null);
         return null;
       }
-      const seq = ++viewSeqRef.current;
       try {
-        const data = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(targetWid)}`);
-        if (seq !== viewSeqRef.current) return null;
-        setView(data);
+        const data = await fetchAndAdoptDetail(queryClient, targetWid);
         changeActiveWid(targetWid);
         return data;
       } catch (e: any) {
-        if (seq === viewSeqRef.current) notify(e.message);
+        notify(e.message);
         return null;
       }
     },
-    [notify]
+    [queryClient]
   );
-
-  useEffect(() => {
-    loadWorks();
-    loadConversations();
-    studioGet<WorkspaceInfo>("pipeline/workspace").then(setWorkspace).catch(() => {});
-    studioGet<{ items: any[] }>("skills/list").then((r) => setSkills(r.items || (Array.isArray(r) ? (r as any) : []))).catch(() => {});
-  }, [refreshTick]);
 
   // §10.2 prefill: never remount; empty draft fills, non-empty conflicts.
   useEffect(() => {
     if (!prefill || prefill === lastPrefillRef.current) return;
     lastPrefillRef.current = prefill;
-    const cur = draftRef.current;
+    const cur = useChatStore.getState().draft;
     if (!cur) {
       writeDraft(prefill, "prefill");
       setPrefillNotice("filled");
@@ -434,6 +371,7 @@ export function ChatView({
   // unconfirmed bubbles + drafts; only scroll/focus are lost).
   useEffect(() => {
     if (!convIdRef.current) restoreOutboxFor(null);
+    else writeDraft(readDraftKey(convIdRef.current), "typing");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -442,65 +380,11 @@ export function ChatView({
     const widNow = activeWidRef.current;
     if (!widNow) return;
     try {
-      const parsed = JSON.parse(localStorage.getItem(`wwp-confirm:${widNow}`) || "[]");
+      const parsed = JSON.parse(localStorage.getItem(confirmKeyFor(widNow)) || "[]");
       const list = Array.isArray(parsed) ? parsed : [];
       setConfirmNotes((p) => ({ ...p, [widNow]: list }));
     } catch {}
   }, [activeWid]);
-
-  // §11.2/§11.3: background polling with a fingerprint gate (not token-only),
-  // paused while the embedded preview owns polling.
-  useEffect(() => {
-    if (!view || showPreview) return;
-    const vid = view.id;
-    const rec = view.record;
-    const running =
-      view.thread_running || ["draft", "concept", "build"].some((k) => rec.jobs[k as "draft"]?.status === "running");
-    if (!running) return;
-    const fingerprint = (v: WpDetail) => {
-      let steps = 0;
-      let lastStep = "";
-      for (const th of v.record.threads || []) {
-        for (const m of th.messages || []) {
-          steps += (m.steps || []).length;
-          const ls = (m.steps || [])[(m.steps || []).length - 1];
-          if (ls) lastStep = `${ls.status}:${ls.text}`;
-        }
-      }
-      const q = (v.record.pending_queue || []).map((x) => `${x.id}:${x.message}`).join("|");
-      return `${v.token}#${v.thread_running ? 1 : 0}#${q}#${steps}#${lastStep}`;
-    };
-    if (lastPollForRef.current !== vid) {
-      lastPollForRef.current = vid;
-      lastFingerprintRef.current = fingerprint(view);
-    }
-    const timer = window.setInterval(async () => {
-      try {
-        const seq = ++viewSeqRef.current;
-        const fresh = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(vid)}`);
-        if (seq !== viewSeqRef.current) return;
-        setPollErr(false);
-        const fp = fingerprint(fresh);
-        if (fp === lastFingerprintRef.current) return;
-        lastFingerprintRef.current = fp;
-        setView(fresh);
-        // §4.4: surface the running step in the in-flight placeholder.
-        let best: { n: number; text: string } | null = null;
-        for (const th of fresh.record.threads || []) {
-          for (const m of th.messages || []) {
-            if (m.status === "running" && (m.steps || []).length) {
-              best = { n: m.steps.length, text: m.steps[m.steps.length - 1].text || "" };
-            }
-          }
-        }
-        setPlaceholderSteps(best);
-      } catch {
-        setPollErr(true);
-      }
-    }, 1600);
-    return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [view?.token, view?.thread_running, view?.id, showPreview]);
 
   // 1s ticker drives the awaiting elapsed-seconds copy (§4.4).
   const hasInflight = localTurns.some((t) => t.status === "sending" || t.status === "awaiting");
@@ -545,7 +429,7 @@ export function ChatView({
       }
     } catch {}
     try {
-      const res = await studioPost<{ conversation: ConversationSummary; workspace?: WorkspaceInfo }>("pipeline/conversation-create", {
+      const res = await postJson<{ conversation: ConversationSummary; workspace?: any }>("pipeline/conversation-create", {
         workspace_id: workspaceRef.current?.workspace_id || "",
         current_work_id: activeWidRef.current || wid || "",
         active_work_id: activeWidRef.current || wid || "",
@@ -553,7 +437,7 @@ export function ChatView({
       setConvId(res.conversation.id);
       convIdRef.current = res.conversation.id;
       if (res.workspace) {
-        setWorkspace(res.workspace);
+        queryClient.setQueryData(queryKeys.workspace, res.workspace);
         workspaceRef.current = res.workspace;
       }
       await loadConversations();
@@ -575,7 +459,10 @@ export function ChatView({
         setConvId(existing.id);
         convIdRef.current = existing.id;
         setConvMessages(Array.isArray(existing.messages) ? existing.messages : []);
-        if (!localTurnsRef.current.length) restoreOutboxFor(existing.id);
+        // Align draft to the backfilled bucket's LS value (plan §4.4/§6 B5):
+        // the chat store may still hold a previous bucket's draft on remount.
+        writeDraft(readDraftKey(existing.id), "typing");
+        if (!useChatStore.getState().localTurns.length) restoreOutboxFor(existing.id);
       }
     })();
     return () => {
@@ -626,7 +513,7 @@ export function ChatView({
         localStorage.setItem("wwp-active-work", item.id);
       } catch {}
       if (convIdRef.current) {
-        studioPost("pipeline/conversation-bind", {
+        postJson("pipeline/conversation-bind", {
           conversation_id: convIdRef.current,
           workspace_id: workspaceRef.current?.workspace_id || "",
           current_work_id: item.id,
@@ -636,7 +523,7 @@ export function ChatView({
     } else {
       notify(`已将「${item.title}」作为参考引用（不切换当前作品）`);
     }
-    writeDraft(draftRef.current.replace(/@[^\s]*$/, "") + `@${item.title} `, "insert-ref");
+    writeDraft(useChatStore.getState().draft.replace(/@[^\s]*$/, "") + `@${item.title} `, "insert-ref");
     closePanels(true);
   };
 
@@ -652,36 +539,36 @@ export function ChatView({
     const token = view.token;
     try {
       if (actionId === "approve-plan") {
-        const next = await studioPost<WpDetail>("pipeline/approve-plan", { id, token });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/approve-plan", { id, token });
+        adoptDetail(queryClient, next);
         notify("规划已确认，进入概念图阶段");
       } else if (actionId === "generate-concept") {
-        const next = await studioPost<WpDetail>("pipeline/generate-concept", { id, token });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/generate-concept", { id, token });
+        adoptDetail(queryClient, next);
         notify("已启动概念图生成");
       } else if (actionId === "run-simulator") {
-        const next = await studioPost<WpDetail>("pipeline/run-check", { id, mode: "simulator", retry: true });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/run-check", { id, mode: "simulator", retry: true });
+        adoptDetail(queryClient, next);
         notify("模拟器测试已执行");
       } else if (actionId === "run-device") {
-        const next = await studioPost<WpDetail>("pipeline/run-check", { id, mode: "device", retry: true });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/run-check", { id, mode: "device", retry: true });
+        adoptDetail(queryClient, next);
         notify("真机测试已执行");
       } else if (actionId === "enhance-prompt") {
-        const base = draftRef.current.trim() || view.record.origin.idea || "";
+        const base = useChatStore.getState().draft.trim() || view.record.origin.idea || "";
         const expanded = `镜头：竖-screen 主视觉，前景/中景/远景三层分离；光影：${base}，顶部时钟区保持纯净留白；质感：细腻纸纹与柔和边缘光；运动：待机呼吸微动 → 触发反馈 60fps → 平滑收束；情绪：${view.record.attributes.mood || "安静治愈"}。请在此基础上继续深化。`;
         writeDraft(expanded, "enhance");
         notify("已扩写为可执行描述，回填输入区供复审");
         closePanels(true);
         return;
       } else if (actionId === "compact") {
-        const next = await studioPost<WpDetail>("pipeline/compact", { id, token });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/compact", { id, token });
+        adoptDetail(queryClient, next);
         notify("已生成上下文压缩摘要（锚定当前 stage/version）");
       } else if (actionId.startsWith("reopen:")) {
         const stage = actionId.slice(7);
-        const next = await studioPost<WpDetail>("pipeline/reopen-stage", { id, token, stage, confirm_clear: true });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/reopen-stage", { id, token, stage, confirm_clear: true });
+        adoptDetail(queryClient, next);
         notify(`已退回「${stage}」阶段，相应确认态已清除`);
       } else if (actionId === "use-as-reference") {
         notify("已将当前作品设为参考引用");
@@ -697,15 +584,15 @@ export function ChatView({
   // ---------- send state machine (§4–§7) ----------
 
   function patchTurn(localId: string, patch: Partial<LocalTurn>) {
-    commitTurns(localTurnsRef.current.map((t) => (t.localId === localId ? { ...t, ...patch } : t)));
+    commitTurns(useChatStore.getState().localTurns.map((t) => (t.localId === localId ? { ...t, ...patch } : t)));
   }
 
   function removeTurn(localId: string) {
-    commitTurns(localTurnsRef.current.filter((t) => t.localId !== localId));
+    commitTurns(useChatStore.getState().localTurns.filter((t) => t.localId !== localId));
   }
 
   function pumpQueue() {
-    const list = localTurnsRef.current;
+    const list = useChatStore.getState().localTurns;
     if (list.some((t) => t.status === "sending" || t.status === "awaiting")) return;
     const nextTurn = list.find((t) => t.status === "queued");
     if (nextTurn) void dispatchTurn(nextTurn.localId);
@@ -769,7 +656,13 @@ export function ChatView({
 
     // done / partial: consume the optimistic bubble, adopt server rows (§5.3).
     removeTurn(turn.localId);
-    if (sans && current) setConvMessages(sans);
+    if (sans && current) {
+      const cidNow = turn.convId || convIdRef.current;
+      if (cidNow) {
+        queryClient.setQueryData(queryKeys.conversation(cidNow), (prev: any) => ({ ...(prev || {}), id: cidNow, messages: sans }));
+      }
+      setConvMessages(sans);
+    }
     const rowForTools = sans
       ? [...sans].reverse().find((m) => m?.role === "assistant")
       : undefined;
@@ -817,7 +710,7 @@ export function ChatView({
 
     if (current) {
       // §5.4 guarded view adoption (never write another conversation's view).
-      if (res.view) setView(res.view);
+      if (res.view) adoptDetail(queryClient, res.view);
       const newWid = res.created_work_ids?.[0] || res.touched_work_ids?.[res.touched_work_ids.length - 1];
       if (newWid) {
         changeActiveWid(newWid);
@@ -840,9 +733,9 @@ export function ChatView({
       } else if (partial && turn.answerPresent) {
         // F2 card answers stay answered (§7.5).
       }
-      await loadWorks();
+      await queryClient.refetchQueries({ queryKey: queryKeys.pipelineList });
     }
-    await loadConversations().catch(() => {});
+    await queryClient.refetchQueries({ queryKey: queryKeys.conversations }).catch(() => {});
     pumpQueue();
   }
 
@@ -865,7 +758,7 @@ export function ChatView({
     setStopWaitPending(false);
     // Freeze the local queue (§7.2): queued -> queued-paused, no auto-dispatch.
     commitTurns(
-      localTurnsRef.current.map((t) =>
+      useChatStore.getState().localTurns.map((t) =>
         t.localId === turn.localId
           ? { ...t, status: "stopped" as TurnStatus }
           : t.status === "queued"
@@ -881,7 +774,7 @@ export function ChatView({
   }
 
   async function dispatchTurn(localId: string) {
-    const turn0 = localTurnsRef.current.find((t) => t.localId === localId);
+    const turn0 = useChatStore.getState().localTurns.find((t) => t.localId === localId);
     if (!turn0) return;
     if (turn0.status === "sending" || turn0.status === "awaiting") return;
     if (dispatchLockRef.current) return;
@@ -909,20 +802,20 @@ export function ChatView({
         } catch {}
         patchTurn(localId, { convId: cid });
         // Move persisted outbox from pending to the real bucket.
-        const pendingOutbox = readOutbox(outboxKeyFor(null));
+        const pendingOutbox = readOutbox<LocalTurn>(outboxKeyFor(null));
         if (pendingOutbox.length) {
-          const merged = [...readOutbox(outboxKeyFor(cid)), ...pendingOutbox.map((t) => ({ ...t, convId: cid }))];
+          const merged = [...readOutbox<LocalTurn>(outboxKeyFor(cid)), ...pendingOutbox.map((t) => ({ ...t, convId: cid }))];
           writeOutbox(outboxKeyFor(cid), merged);
           try {
             localStorage.removeItem(outboxKeyFor(null));
           } catch {}
-          commitTurns(localTurnsRef.current.map((t) => (t.convId ? t : { ...t, convId: cid })));
+          commitTurns(useChatStore.getState().localTurns.map((t) => (t.convId ? t : { ...t, convId: cid })));
         }
         turn = { ...turn, convId: cid };
       }
     } catch (e: any) {
       dispatchLockRef.current = false;
-      const latest = localTurnsRef.current.find((t) => t.localId === localId) || turn;
+      const latest = useChatStore.getState().localTurns.find((t) => t.localId === localId) || turn;
       settleUnknown(latest, e?.message || "发送失败。", "会话未建立，发送结果未确认");
       return;
     }
@@ -944,7 +837,7 @@ export function ChatView({
         { signal: controller.signal }
       );
     } catch (e: any) {
-      const latest = localTurnsRef.current.find((t) => t.localId === localId) || turn;
+      const latest = useChatStore.getState().localTurns.find((t) => t.localId === localId) || turn;
       if (e?.name === "AbortError") {
         settleStopped(latest);
       } else {
@@ -952,7 +845,7 @@ export function ChatView({
       }
       return;
     }
-    const latest = localTurnsRef.current.find((t) => t.localId === localId) || turn;
+    const latest = useChatStore.getState().localTurns.find((t) => t.localId === localId) || turn;
     await settleTurn({ ...latest, convId: cid }, res);
   }
 
@@ -967,7 +860,7 @@ export function ChatView({
     at?: number;
   }): LocalTurn {
     const bucket = currentBucket();
-    const inBucket = localTurnsRef.current.filter((t) => bucketOf(t.convId) === bucket);
+    const inBucket = useChatStore.getState().localTurns.filter((t) => bucketOf(t.convId) === bucket);
     const inflight = inBucket.some((t) => t.status === "sending" || t.status === "awaiting");
     const localId = newLocalId();
     const turn: LocalTurn = {
@@ -984,7 +877,7 @@ export function ChatView({
       questionId: input.questionId,
       fromServerQueue: input.fromServerQueue,
     };
-    commitTurns([...localTurnsRef.current, turn]);
+    commitTurns([...useChatStore.getState().localTurns, turn]);
     return turn;
   }
 
@@ -1007,7 +900,7 @@ export function ChatView({
   }
 
   function submitComposer() {
-    const text = draftRef.current.trim();
+    const text = useChatStore.getState().draft.trim();
     if (!text) {
       if (skillRefs.length || attachments.length) setWeakHint("写点文字再发送（附件将随这条消息一起发）");
       return;
@@ -1017,7 +910,7 @@ export function ChatView({
       return;
     }
     const bucket = currentBucket();
-    if (localTurnsRef.current.filter((t) => bucketOf(t.convId) === bucket && ["queued", "queued-paused"].includes(t.status)).length >= 20) {
+    if (useChatStore.getState().localTurns.filter((t) => bucketOf(t.convId) === bucket && ["queued", "queued-paused"].includes(t.status)).length >= 20) {
       setWeakHint("排队过多（20 条），先等当前轮完成或撤回");
       return;
     }
@@ -1040,7 +933,7 @@ export function ChatView({
       const current = activeQuestionRef.current;
       if (!current || current.state !== "active") return;
       const q = current.question;
-      if (qSubmitRef.current === null && localTurnsRef.current.some((t) => t.questionId === q.question_id && ["sending", "awaiting", "queued"].includes(t.status))) return;
+      if (qSubmitRef.current === null && useChatStore.getState().localTurns.some((t) => t.questionId === q.question_id && ["sending", "awaiting", "queued"].includes(t.status))) return;
       const labels = (answer.optionIds || [])
         .map((id) => q.options.find((o) => o.id === id)?.label)
         .filter(Boolean) as string[];
@@ -1053,7 +946,7 @@ export function ChatView({
         text = custom || (labels[0] ? `选择：${labels[0]}` : "");
       }
       if (!text) return;
-      const already = localTurnsRef.current.some(
+      const already = useChatStore.getState().localTurns.some(
         (t) => t.questionId === q.question_id && ["sending", "awaiting", "queued"].includes(t.status)
       );
       if (already) return;
@@ -1072,7 +965,7 @@ export function ChatView({
     removeTurn(turn.localId);
     dispatchedIdsRef.current.delete(turn.localId);
     abortRef.current.delete(turn.localId);
-    const cur = draftRef.current;
+    const cur = useChatStore.getState().draft;
     writeDraft(cur ? `${cur}\n${turn.text}` : turn.text, "restore-queue");
     setAttachments((prev) => {
       const seen = new Set(prev.map((a) => `${a.name}|${a.kind}`));
@@ -1094,7 +987,7 @@ export function ChatView({
     }
     // Re-read the live copy (the click may carry a stale snapshot), and
     // never stomp a concurrent bucket change.
-    const live = localTurnsRef.current.find((t) => t.localId === turn.localId);
+    const live = useChatStore.getState().localTurns.find((t) => t.localId === turn.localId);
     if (!live || (live.status !== "failed" && live.status !== "unknown" && live.status !== "stopped")) return;
     patchTurn(turn.localId, { status: "sending", error: undefined });
     const seq = ++convSeqRef.current;
@@ -1110,6 +1003,10 @@ export function ChatView({
       return;
     }
     if (!stillCurrent(turn)) return;
+    // Imperative reconcile read only (plan §4.1:280-284): intentionally NOT
+    // written to the ['conversation'] cache — the derived effect must not
+    // also fire for this snapshot read. convSeqRef above stays the sole
+    // late-response guard for this path.
     setConvMessages(messages);
     const idx = findServerUserIndex(messages, live.text);
     if (idx >= 0) {
@@ -1133,10 +1030,10 @@ export function ChatView({
   }
 
   function manualDispatch(turn: LocalTurn) {
-    const live = localTurnsRef.current.find((t) => t.localId === turn.localId);
+    const live = useChatStore.getState().localTurns.find((t) => t.localId === turn.localId);
     if (!live || live.status !== "queued-paused") return;
     const bucket = bucketOf(live.convId);
-    const inflight = localTurnsRef.current.some(
+    const inflight = useChatStore.getState().localTurns.some(
       (t) => bucketOf(t.convId) === bucket && (t.status === "sending" || t.status === "awaiting")
     );
     if (inflight) {
@@ -1149,7 +1046,7 @@ export function ChatView({
 
   /** §7.2 stop-waiting: abort the local gateway wait only (no server claim). */
   function stopWaiting() {
-    const turn = localTurnsRef.current.find((t) => t.status === "sending" || t.status === "awaiting");
+    const turn = useChatStore.getState().localTurns.find((t) => t.status === "sending" || t.status === "awaiting");
     if (!turn) return;
     setStopWaitPending(true);
     setStopErr("");
@@ -1163,8 +1060,8 @@ export function ChatView({
     setStoppingTask(true);
     setStopErr("");
     try {
-      const next = await studioPost<WpDetail>("pipeline/cancel-turn", { id: view.id });
-      setView(next);
+      const next = await postJson<WpDetail>("pipeline/cancel-turn", { id: view.id });
+      adoptDetail(queryClient, next);
       setStopTaskConfirm(false);
       if (snapshot.length) {
         const restored: LocalTurn[] = snapshot.map((q, i) => ({
@@ -1182,7 +1079,7 @@ export function ChatView({
         restored.forEach((r) => {
           r.clientRequestId = r.localId;
         });
-        commitTurns([...localTurnsRef.current, ...restored]);
+        commitTurns([...useChatStore.getState().localTurns, ...restored]);
         setWeakHint(`服务端队列已退回为下方 ${restored.length} 条本机气泡，可逐条发送/编辑/撤回`);
       } else {
         setWeakHint("已停止任务；保留的产物见时间线（已确认部分不受影响）");
@@ -1285,8 +1182,8 @@ export function ChatView({
     if (url && view?.id) {
       try {
         const beforeLen = (view.record.plan.references || []).length;
-        const next = await studioPost<WpDetail>("pipeline/add-reference", { id: view.id, token: view.token, url });
-        setView(next);
+        const next = await postJson<WpDetail>("pipeline/add-reference", { id: view.id, token: view.token, url });
+        adoptDetail(queryClient, next);
         const refs = next.record.plan.references || [];
         let idx = refs.findIndex((r, i) => i >= beforeLen);
         if (idx < 0) idx = refs.length - 1;
@@ -1469,7 +1366,7 @@ export function ChatView({
       }
       return true;
     }
-    if (draftRef.current !== "") return false;
+    if (useChatStore.getState().draft !== "") return false;
     const idx = dir === -1 ? items.length - 1 : 0;
     histRef.current = { key, idx, active: true };
     setHistIdx(idx);
@@ -1490,7 +1387,7 @@ export function ChatView({
   const cardAnswerInflight = Boolean(
     activeQuestion && localTurns.some((t) => t.questionId === activeQuestion.question.question_id && ["sending", "awaiting", "queued"].includes(t.status))
   );
-  const heroOnly = worksLoaded && works.length === 0 && !view && !wid;
+  const heroOnly = worksQuery.isSuccess && works.length === 0 && !view && !wid;
 
   // §8.1 anchor: a fresh pending interaction announces itself in the timeline.
   useEffect(() => {
@@ -1644,7 +1541,7 @@ export function ChatView({
       id,
       window.setTimeout(() => {
         try {
-          localStorage.setItem(`wwp-qedit:${id}`, val);
+          localStorage.setItem(qeditKeyFor(id), val);
         } catch {}
       }, 300)
     );
@@ -1653,7 +1550,7 @@ export function ChatView({
   const queueEditValue = (q: any): string => {
     if (queueEdit[q.id] !== undefined) return queueEdit[q.id];
     try {
-      const saved = localStorage.getItem(`wwp-qedit:${q.id}`);
+      const saved = localStorage.getItem(qeditKeyFor(q.id));
       if (saved !== null) return saved;
     } catch {}
     return q.message;
@@ -1661,7 +1558,7 @@ export function ChatView({
 
   const queueEditDirty = (q: any): boolean => {
     try {
-      const saved = localStorage.getItem(`wwp-qedit:${q.id}`);
+      const saved = localStorage.getItem(qeditKeyFor(q.id));
       return saved !== null && saved !== q.message;
     } catch {
       return false;
@@ -1673,7 +1570,7 @@ export function ChatView({
     if (t) window.clearTimeout(t);
     qeditTimersRef.current.delete(id);
     try {
-      localStorage.removeItem(`wwp-qedit:${id}`);
+      localStorage.removeItem(qeditKeyFor(id));
     } catch {}
     setQueueEdit((p) => {
       const next = { ...p };
@@ -1700,9 +1597,8 @@ export function ChatView({
       loadView(pointer);
     } else {
       changeActiveWid("");
-      setView(null);
     }
-    void refreshConvMessages(c.id);
+    void fetchConversation(queryClient, c.id).catch(() => {});
   }
 
   function newConversation() {
@@ -1717,7 +1613,6 @@ export function ChatView({
     setAttachments([]);
     setSkillRefs([]);
     changeActiveWid("");
-    setView(null);
     setShowPreview(false);
     writeDraft("", "typing");
     // Keep pending-bucket outbox bubbles (§10.2: new conversation must not
@@ -1752,7 +1647,7 @@ export function ChatView({
       e.preventDefault();
       const aq = activeQuestionRef.current;
       // §8.3: empty draft + active question card => answer the card.
-      if (aq?.state === "active" && !draftRef.current.trim() && !skillRefs.length && !attachments.length) {
+      if (aq?.state === "active" && !useChatStore.getState().draft.trim() && !skillRefs.length && !attachments.length) {
         qSubmitRef.current?.();
         return;
       }
@@ -1825,8 +1720,9 @@ export function ChatView({
                         title={c.pinned ? "取消置顶" : "置顶"}
                         className="ml-auto hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         onClick={async () => {
-                          try { await studioPost("pipeline/conversation-pin", { conversation_id: c.id, pinned: !c.pinned }); } catch (e: any) { notify(e.message); return; }
-                          await loadConversations();
+                          try { await postJson("pipeline/conversation-pin", { conversation_id: c.id, pinned: !c.pinned }); } catch (e: any) { notify(e.message); return; }
+                          await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
+                          await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
                         }}
                       >
                         {c.pinned ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
@@ -1837,8 +1733,9 @@ export function ChatView({
                         onClick={async () => {
                           const t = window.prompt("对话标题", c.title);
                           if (t?.trim()) {
-                            try { await studioPost("pipeline/conversation-rename", { conversation_id: c.id, title: t.trim() }); } catch (e: any) { notify(e.message); return; }
-                            await loadConversations();
+                            try { await postJson("pipeline/conversation-rename", { conversation_id: c.id, title: t.trim() }); } catch (e: any) { notify(e.message); return; }
+                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
+                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
                           }
                         }}
                       >
@@ -1849,8 +1746,9 @@ export function ChatView({
                         className="hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         onClick={async () => {
                           if (window.confirm("归档该对话？归档后可恢复。")) {
-                            try { await studioPost("pipeline/conversation-archive", { conversation_id: c.id, archived: true }); } catch (e: any) { notify(e.message); return; }
-                            await loadConversations();
+                            try { await postJson("pipeline/conversation-archive", { conversation_id: c.id, archived: true }); } catch (e: any) { notify(e.message); return; }
+                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
+                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
                           }
                         }}
                       >
@@ -1863,8 +1761,9 @@ export function ChatView({
                         className="hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                         onClick={async () => {
                           if (window.confirm("删除该对话？此操作不可恢复。")) {
-                            await studioPost("pipeline/conversation-delete", { conversation_id: c.id });
-                            await loadConversations();
+                            await postJson("pipeline/conversation-delete", { conversation_id: c.id });
+                            await queryClient.refetchQueries({ queryKey: queryKeys.conversation(c.id) }).catch(() => {});
+                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
                             writeDraftKey(c.id, "");
                             try {
                               localStorage.removeItem(outboxKeyFor(c.id));
@@ -1874,7 +1773,6 @@ export function ChatView({
                               convIdRef.current = "";
                               setConvMessages([]);
                               changeActiveWid("");
-                              setView(null);
                               setAttachments([]);
                               setSkillRefs([]);
                               setActiveQuestion(null);
@@ -1956,7 +1854,7 @@ export function ChatView({
                 <Button type="button" size="xs" variant="outline" onClick={() => setShowPreview((v) => !v)}>
                   {showPreview ? "收起预览" : "查看当前作品"}
                 </Button>
-                <Button type="button" size="xs" variant="ghost" onClick={() => navigate("pipeline")}>
+                <Button type="button" size="xs" variant="ghost" onClick={() => navigate(buildHash({ section: "pipeline" }))}>
                   在研库
                 </Button>
               </div>
@@ -1964,20 +1862,7 @@ export function ChatView({
 
             {showPreview ? (
               <div className="mb-3 max-h-[50vh] shrink-0 overflow-y-auto rounded-xl border bg-muted/20 p-3">
-                <PipelineDetailView
-                  wid={view.id}
-                  navigate={navigate}
-                  notify={notify}
-                  refreshTick={refreshTick}
-                  onViewUpdated={(v) => {
-                    // §11.3: single-writer preview replies carry a seq guard.
-                    if (v && typeof v === "object" && "token" in v) {
-                      viewSeqRef.current += 1;
-                      setView(v);
-                    }
-                    loadWorks();
-                  }}
-                />
+                <PipelineDetailView wid={view.id} navigate={navigate} />
               </div>
             ) : null}
           </>
@@ -1994,8 +1879,8 @@ export function ChatView({
               variant="outline"
               onClick={async () => {
                 if (!view) return;
-                const next = await studioPost<WpDetail>("pipeline/compact", { id: view.id, token: view.token });
-                setView(next);
+                const next = await postJson<WpDetail>("pipeline/compact", { id: view.id, token: view.token });
+                adoptDetail(queryClient, next);
                 notify("已压缩上下文（锚定当前 stage/version 与已确认规划）");
               }}
             >
@@ -2241,8 +2126,8 @@ export function ChatView({
                       variant="outline"
                       disabled={unchanged || empty}
                       onClick={async () => {
-                        const next = await studioPost<WpDetail>("pipeline/queue-edit", { id: view.id, queue_id: q.id, message: val });
-                        setView(next);
+                        const next = await postJson<WpDetail>("pipeline/queue-edit", { id: view.id, queue_id: q.id, message: val });
+                        adoptDetail(queryClient, next);
                         clearQueueEdit(q.id);
                         notify("队列项已更新");
                       }}
@@ -2254,8 +2139,8 @@ export function ChatView({
                       size="xs"
                       variant="ghost"
                       onClick={async () => {
-                        const next = await studioPost<WpDetail>("pipeline/queue-remove", { id: view.id, queue_id: q.id });
-                        setView(next);
+                        const next = await postJson<WpDetail>("pipeline/queue-remove", { id: view.id, queue_id: q.id });
+                        adoptDetail(queryClient, next);
                         clearQueueEdit(q.id);
                         notify("队列项已撤回");
                       }}
@@ -2320,7 +2205,7 @@ export function ChatView({
                               : label.includes("拒绝") || label.includes("驳回")
                                 ? "已拒绝"
                                 : "已确认";
-                    const key = `wwp-confirm:${activeWidRef.current || view!.id}`;
+                    const key = confirmKeyFor(activeWidRef.current || view!.id);
                     const prev = JSON.parse(localStorage.getItem(key) || "[]");
                     const list = Array.isArray(prev) ? prev : [];
                     const note = {
@@ -2333,15 +2218,10 @@ export function ChatView({
                     localStorage.setItem(key, JSON.stringify(merged));
                     setConfirmNotes((p) => ({ ...p, [activeWidRef.current || view!.id]: merged }));
                   } catch {}
-                  setView(next);
-                  loadWorks();
-                }}
-                onViewRefreshed={(next) => {
-                  if (next && typeof next === "object" && "token" in next) setView(next);
+                  adoptDetail(queryClient, next);
                 }}
                 onCancel={() => setConfirmCollapsed(firstPending.interactionId)}
                 onAfterCardAction={cardAfterAction}
-                notify={notify}
               />
             </>
           ) : firstPending ? (
@@ -2377,8 +2257,8 @@ export function ChatView({
               onClick={async () => {
                 if (!view) return;
                 try {
-                  const next = await studioPost<WpDetail>("pipeline/remove-reference", { id: view.id, token: view.token, index: urlUndo.index });
-                  setView(next);
+                  const next = await postJson<WpDetail>("pipeline/remove-reference", { id: view.id, token: view.token, index: urlUndo.index });
+                  adoptDetail(queryClient, next);
                   setUrlUndo(null);
                   notify("已撤销链接关联");
                 } catch (e: any) {
@@ -2412,7 +2292,7 @@ export function ChatView({
             <Button
               type="button" size="xs" variant="outline"
               onClick={() => {
-                writeDraft(draftRef.current ? `${draftRef.current}\n${prefillConflict}` : prefillConflict, "prefill");
+                writeDraft(useChatStore.getState().draft ? `${useChatStore.getState().draft}\n${prefillConflict}` : prefillConflict, "prefill");
                 setPrefillConflict("");
                 onConsumePrefill?.();
               }}
@@ -2423,7 +2303,7 @@ export function ChatView({
               type="button" size="xs" variant="outline"
               onClick={() => {
                 try {
-                  localStorage.setItem(`wwp-draft:replaced:${bucketOf(convIdRef.current)}`, draftRef.current);
+                  localStorage.setItem(`wwp-draft:replaced:${bucketOf(convIdRef.current)}`, useChatStore.getState().draft);
                 } catch {}
                 writeDraft(prefillConflict, "prefill");
                 setPrefillConflict("");
@@ -2455,7 +2335,7 @@ export function ChatView({
                 try {
                   saved = localStorage.getItem(`wwp-draft:replaced:${bucketOf(convIdRef.current)}`) || "";
                 } catch {}
-                if (saved) writeDraft(draftRef.current ? `${draftRef.current}\n${saved}` : saved, "prefill");
+                if (saved) writeDraft(useChatStore.getState().draft ? `${useChatStore.getState().draft}\n${saved}` : saved, "prefill");
                 setShowRecoverReplaced(false);
               }}
             >
@@ -2475,7 +2355,7 @@ export function ChatView({
             type="button"
             className="inline-flex items-center gap-1 underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
             onClick={() => {
-              writeDraft(draftRef.current + "@", "insert-ref");
+              writeDraft(useChatStore.getState().draft + "@", "insert-ref");
               setAtOpen(true);
               setSlashOpen(false);
               const el = inputRef.current;
@@ -2696,7 +2576,10 @@ export function ChatView({
                         const text = window.prompt("要提炼的经验描述");
                         if (!text?.trim() || !view) return;
                         try {
-                          const res = await studioPost<any>("evolution/distill", { text: text.trim(), scope: "planning", wallpaper_id: view.id });
+                          const res = await postJson<any>("evolution/distill", { text: text.trim(), scope: "planning", wallpaper_id: view.id });
+                          if (res && typeof res === "object" && "stats" in res) {
+                            queryClient.setQueryData(queryKeys.evolution, res);
+                          }
                           notify(res?.badge ? `已提炼：${res.badge.title || "规则已确认落盘"}` : "已提炼进规则库");
                           closePanels(true);
                         } catch (e: any) {
@@ -2706,7 +2589,7 @@ export function ChatView({
                     >
                       提炼经验
                     </Button>
-                    <Button type="button" variant="outline" size="sm" onClick={() => navigate("skills")}>打开技能编辑</Button>
+                    <Button type="button" variant="outline" size="sm" onClick={() => navigate(buildHash({ section: "skills" }))}>打开技能编辑</Button>
                   </div>
                 </div>
                 {slashCount === 0 ? <p className="text-center text-[11px] text-muted-foreground">没有匹配项，按 Esc 关闭</p> : null}

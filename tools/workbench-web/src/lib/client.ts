@@ -287,15 +287,59 @@ async function readJsonBody(resp: Response): Promise<any> {
   }
 }
 
+export interface StudioSession {
+  demo: boolean;
+  request_token: string;
+}
+
+let sessionP: Promise<StudioSession> | null = null;
+
+/**
+ * Singleton session fetch: concurrent callers share one in-flight GET.
+ * On rejection the cache is cleared BEFORE rethrowing so a failed promise
+ * never poisons later POSTs (plan §3.2).
+ */
+export function fetchSession(): Promise<StudioSession> {
+  if (!sessionP) {
+    sessionP = studioGet<StudioSession>("session").catch((e) => {
+      sessionP = null;
+      throw e;
+    });
+  }
+  return sessionP;
+}
+
+export function invalidateSessionCache(): void {
+  sessionP = null;
+}
+
+export class StudioAuthError extends Error {
+  status?: number;
+}
+
+function httpError(body: any, status: number, fallback: string): Error {
+  const err = Object.assign(new Error(body?.error || fallback), { status });
+  return err;
+}
+
+const AUTH_403_MESSAGE = "无法确认提交来自当前工作台";
+
 export async function studioGet<T = any>(endpoint: string, opts?: { signal?: AbortSignal }): Promise<T> {
   const resp = await fetch(`/studio-api/${endpoint}`, { cache: "no-store", mode: "same-origin", signal: opts?.signal });
   const body = await readJsonBody(resp);
-  if (!resp.ok) throw new Error(body.error || `请求异常 (${resp.status})`);
+  if (!resp.ok) throw httpError(body, resp.status, `请求异常 (${resp.status})`);
   return body as T;
 }
 
 export async function studioPost<T = any>(endpoint: string, payload: Record<string, any> = {}, opts?: { signal?: AbortSignal }): Promise<T> {
-  const session = await studioGet<{ demo: boolean; request_token: string }>("session");
+  let session: StudioSession;
+  try {
+    session = await fetchSession();
+  } catch (e) {
+    // Session GET failed before any POST was sent: clear + retry once (no double-write risk).
+    invalidateSessionCache();
+    session = await fetchSession();
+  }
   const resp = await fetch(`/studio-api/${endpoint}`, {
     method: "POST",
     cache: "no-store",
@@ -305,6 +349,14 @@ export async function studioPost<T = any>(endpoint: string, payload: Record<stri
     body: JSON.stringify({ ...payload, _studio_token: session.request_token }),
   });
   const body = await readJsonBody(resp);
-  if (!resp.ok) throw new Error(body.error || `提交失败 (${resp.status})`);
+  if (!resp.ok) {
+    const err = httpError(body, resp.status, `提交失败 (${resp.status})`);
+    // Double-condition auth handling (plan §3.2): only the exact trusted-header
+    // 403 message clears the session cache; never auto-retry this POST.
+    if (resp.status === 403 && String((err as Error).message).includes(AUTH_403_MESSAGE)) {
+      invalidateSessionCache();
+    }
+    throw err;
+  }
   return body as T;
 }

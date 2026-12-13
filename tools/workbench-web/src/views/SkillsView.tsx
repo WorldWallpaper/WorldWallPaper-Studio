@@ -9,7 +9,10 @@ import {
   Sparkles,
   Trash2,
 } from "lucide-react";
-import { studioGet, studioPost } from "@/lib/client";
+import { buildHash } from "@/lib/router";
+import { postJson, queryKeys, useEvolutionQuery, useSkillOneQuery, useSkillsListQuery } from "@/lib/query";
+import { notify } from "@/lib/stores/ui";
+import { useQueryClient } from "@tanstack/react-query";
 import { cn, shortTime } from "@/lib/helpers";
 import {
   Badge,
@@ -78,17 +81,17 @@ interface EvoPayload {
 export function SkillsView({
   skillId,
   navigate,
-  notify,
-  refreshTick,
 }: {
   skillId: string;
+  /** Receives buildHash(...) output (with "#"). */
   navigate: (hash: string) => void;
-  notify: (msg: string) => void;
-  refreshTick: number;
 }) {
+  const queryClient = useQueryClient();
   const [tab, setTab] = useState<"evolution" | "skills">("evolution");
-  const [evo, setEvo] = useState<EvoPayload | null>(null);
-  const [rows, setRows] = useState<any[]>([]);
+  const evolutionQuery = useEvolutionQuery<EvoPayload>();
+  const skillsQuery = useSkillsListQuery();
+  const evo: EvoPayload | null = evolutionQuery.data ?? null;
+  const rows: any[] = skillsQuery.data ?? [];
   const [scope, setScope] = useState<string>("project");
   const [search, setSearch] = useState<string>("");
 
@@ -127,46 +130,45 @@ export function SkillsView({
     tags: "",
   });
 
+  const skillOneQuery = useSkillOneQuery(skillId || "");
+
+  // "new" keeps the local initial form; existing skills refill the editor
+  // whenever the skillOne data ref changes (incl. top-bar refresh), matching
+  // the legacy repaint-on-refresh semantics (plan §4.1).
   useEffect(() => {
-    if (skillId) {
-      if (skillId === "new") {
-        const init = {
-          scope: "project",
-          name: "",
-          editable: true,
-          revision: null,
-          references: [],
-          body: "---\nname: my-skill\ndescription: 说明适用的任务\n---\n\n",
-        };
-        setDetail(init);
-        setActiveFile("SKILL.md");
-        setName(init.name);
-        setBody(init.body);
-        setRefBodies({});
-      } else {
-        studioGet(`skills/one?id=${encodeURIComponent(skillId)}`)
-          .then((d) => {
-            setDetail(d);
-            setActiveFile("SKILL.md");
-            setName(d.name);
-            setBody(d.body);
-            const rb: Record<string, string> = {};
-            for (const r of d.references || []) {
-              rb[r.rel] = r.body;
-            }
-            setRefBodies(rb);
-          })
-          .catch((e) => notify(e.message));
-      }
+    if (!skillId) return;
+    if (skillId === "new") {
+      const init = {
+        scope: "project",
+        name: "",
+        editable: true,
+        revision: null,
+        references: [],
+        body: "---\nname: my-skill\ndescription: 说明适用的任务\n---\n\n",
+      };
+      setDetail(init);
+      setActiveFile("SKILL.md");
+      setName(init.name);
+      setBody(init.body);
+      setRefBodies({});
       return;
     }
-    Promise.all([studioGet<EvoPayload>("evolution/list"), studioGet<any[]>("skills/list")])
-      .then(([evoRes, skillRows]) => {
-        setEvo(evoRes);
-        setRows(skillRows);
-      })
-      .catch((e) => notify(e.message));
-  }, [skillId, refreshTick]);
+    if (skillOneQuery.error) {
+      notify((skillOneQuery.error as Error).message);
+      return;
+    }
+    const d = skillOneQuery.data;
+    if (!d) return;
+    setDetail(d);
+    setActiveFile("SKILL.md");
+    setName(d.name);
+    setBody(d.body || "");
+    const rb: Record<string, string> = {};
+    for (const r of d.references || []) {
+      rb[r.rel] = r.body;
+    }
+    setRefBodies(rb);
+  }, [skillId, skillOneQuery.data, skillOneQuery.error]);
 
   // Detail editor for a single Skill (SKILL.md + references/*.md)
   if (skillId) {
@@ -177,7 +179,7 @@ export function SkillsView({
 
     return (
       <div className="space-y-5">
-        <Button variant="ghost" size="sm" onClick={() => navigate("skills")}>
+        <Button variant="ghost" size="sm" onClick={() => navigate(buildHash({ section: "skills" }))}>
           <ArrowLeft className="h-4 w-4" /> 返回技能与自进化中心
         </Button>
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -221,19 +223,22 @@ export function SkillsView({
                   setSaving(true);
                   try {
                     if (activeFile === "SKILL.md") {
-                      const saved = await studioPost("skills/save", {
+                      const saved = await postJson("skills/save", {
                         name,
                         body,
                         revision: detail.revision,
                       });
                       notify("SKILL.md 已保存");
-                      navigate(`skills/${saved.id}`);
+                      await queryClient.refetchQueries({ queryKey: queryKeys.skillOne(saved.id) }).catch(() => {});
+                      await queryClient.invalidateQueries({ queryKey: queryKeys.skillsList });
+                      navigate(buildHash({ section: "skills", subId: saved.id }));
                     } else {
-                      await studioPost("skills/save-reference", {
+                      await postJson("skills/save-reference", {
                         name,
                         rel: activeFile,
                         body: refBodies[activeFile] || "",
                       });
+                      await queryClient.invalidateQueries({ queryKey: queryKeys.skillOne(skillId) });
                       notify(`子手册 ${activeFile} 已保存`);
                     }
                   } catch (err: any) {
@@ -327,7 +332,7 @@ export function SkillsView({
           <Button size="sm" variant="outline" onClick={() => openNewRuleModal()}>
             <Plus className="h-4 w-4" /> 手动录入准则
           </Button>
-          <Button size="sm" onClick={() => navigate("skills/new")}>
+          <Button size="sm" onClick={() => navigate(buildHash({ section: "skills", subId: "new" }))}>
             <Plus className="h-4 w-4" /> 新建项目技能
           </Button>
         </div>
@@ -357,7 +362,7 @@ export function SkillsView({
             <span>·</span>
             <button
               type="button"
-              onClick={() => navigate(`skills/${encodeURIComponent(evo.skill_id)}`)}
+              onClick={() => navigate(buildHash({ section: "skills", subId: evo.skill_id }))}
               className="font-medium text-primary hover:underline"
             >
               直接查看/编辑 worldwallpaper-evolution/SKILL.md →
@@ -388,7 +393,7 @@ export function SkillsView({
                         <CardDescription className="flex flex-wrap items-center gap-2 text-xs">
                           <button
                             type="button"
-                            onClick={() => evo && navigate(`skills/${encodeURIComponent(evo.skill_id)}`)}
+                            onClick={() => evo && navigate(buildHash({ section: "skills", subId: evo.skill_id }))}
                             className="font-mono hover:underline"
                           >
                             {pbLabel}
@@ -404,11 +409,12 @@ export function SkillsView({
                           checked={r.enabled}
                           onCheckedChange={async (checked) => {
                             try {
-                              const next = await studioPost<EvoPayload>("evolution/toggle", {
+                              const next = await postJson<EvoPayload>("evolution/toggle", {
                                 id: r.id,
                                 enabled: checked,
                               });
-                              setEvo(next);
+                              queryClient.setQueryData(queryKeys.evolution, next);
+                              void queryClient.invalidateQueries({ queryKey: queryKeys.skillsList });
                               notify(checked ? `已启用 ${r.code} 并同步写入 SKILL.md` : `已停用 ${r.code} 并更新 SKILL.md`);
                             } catch (e: any) {
                               notify(e.message);
@@ -425,8 +431,9 @@ export function SkillsView({
                           title="移除该准则"
                           onClick={async () => {
                             try {
-                              const next = await studioPost<EvoPayload>("evolution/delete", { id: r.id });
-                              setEvo(next);
+                              const next = await postJson<EvoPayload>("evolution/delete", { id: r.id });
+                              queryClient.setQueryData(queryKeys.evolution, next);
+                              void queryClient.invalidateQueries({ queryKey: queryKeys.skillsList });
                               notify(`已从 Skill 移除 ${r.code}`);
                             } catch (e: any) {
                               notify(e.message);
@@ -478,7 +485,7 @@ export function SkillsView({
                   <button
                     key={pb.id}
                     type="button"
-                    onClick={() => evo && navigate(`skills/${encodeURIComponent(evo.skill_id)}`)}
+                    onClick={() => evo && navigate(buildHash({ section: "skills", subId: evo.skill_id }))}
                     className="w-full rounded-lg border bg-muted/30 px-3 py-2 text-left transition-colors hover:border-foreground/30"
                   >
                     <div className="text-xs font-medium">{pb.label}</div>
@@ -546,7 +553,7 @@ export function SkillsView({
               <Card
                 key={r.id}
                 className="cursor-pointer transition-colors hover:border-foreground/30"
-                onClick={() => navigate(`skills/${encodeURIComponent(r.id)}`)}
+                onClick={() => navigate(buildHash({ section: "skills", subId: r.id }))}
               >
                 <CardHeader className="p-4">
                   <div className="flex items-center justify-between gap-3">
@@ -574,11 +581,12 @@ export function SkillsView({
             if (!distillText.trim()) return;
             setDistilling(true);
             try {
-              const res = await studioPost<EvoPayload & { badge: any }>("evolution/distill", {
+              const res = await postJson<EvoPayload & { badge: any }>("evolution/distill", {
                 text: distillText.trim(),
                 scope: distillScope,
               });
-              setEvo(res);
+              queryClient.setQueryData(queryKeys.evolution, res);
+              void queryClient.invalidateQueries({ queryKey: queryKeys.skillsList });
               setDistillText("");
               setDistillOpen(false);
               notify(`已提炼并写入 Skill：${res.badge.code} · ${res.badge.title}`);
@@ -629,14 +637,15 @@ export function SkillsView({
           onSubmit={async (e) => {
             e.preventDefault();
             try {
-              const next = await studioPost<EvoPayload>("evolution/save-rule", {
+              const next = await postJson<EvoPayload>("evolution/save-rule", {
                 ...editRule,
                 tags: editRule.tags
                   .split(/[,，\s]+/)
                   .map((s) => s.trim())
                   .filter(Boolean),
               });
-              setEvo(next);
+              queryClient.setQueryData(queryKeys.evolution, next);
+              void queryClient.invalidateQueries({ queryKey: queryKeys.skillsList });
               setRuleModalOpen(false);
               notify("准则已保存并同步至 .agents/skills/worldwallpaper-evolution/");
             } catch (err: any) {

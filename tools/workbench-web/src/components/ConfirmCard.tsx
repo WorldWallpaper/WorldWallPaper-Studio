@@ -1,5 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { studioPost, type PendingInteraction, type WpDetail } from "@/lib/client";
+import { useQueryClient } from "@tanstack/react-query";
+import type { PendingInteraction, WpDetail } from "@/lib/client";
+import { adoptDetail, fetchDetail, postJson } from "@/lib/query";
+import { notify } from "@/lib/stores/ui";
 import { isCoarsePointer, isImeComposing } from "@/lib/helpers";
 import { Badge, Button, Textarea } from "@/components/ui/primitives";
 import { cn } from "@/lib/helpers";
@@ -26,7 +29,6 @@ export function ConfirmCard({
   catalog,
   onResolved,
   onCancel,
-  notify,
   onViewRefreshed,
   onAfterCardAction,
 }: {
@@ -35,9 +37,8 @@ export function ConfirmCard({
   catalog?: any;
   onResolved: (next: WpDetail, result?: { kind: string; label: string }) => void;
   onCancel: () => void;
-  notify: (msg: string) => void;
-  /** H2: parent updates its view/token from a draft-save response without
-   * clobbering the user's in-flight note/selection. */
+  /** Legacy callback kept for contract stability; when omitted the card
+   * adopts the fresh detail into the query cache itself. */
   onViewRefreshed?: (next: WpDetail) => void;
   /** §8.2-4: called on resolve/cancel so ChatView can return focus to the
    * composer only if focus is still inside this card. */
@@ -51,6 +52,16 @@ export function ConfirmCard({
   const [riskConfirmed, setRiskConfirmed] = useState(false);
   // I-4/M3: roving anchor != checked until explicit pick.
   const [explicitPicked, setExplicitPicked] = useState(false);
+  const queryClient = useQueryClient();
+  const refreshView = useCallback(
+    (next: WpDetail) => {
+      if (next && typeof next === "object" && "token" in next) {
+        if (onViewRefreshed) onViewRefreshed(next);
+        else adoptDetail(queryClient, next);
+      }
+    },
+    [onViewRefreshed, queryClient]
+  );
   const composingRef = useRef(false);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const enteredRef = useRef(false);
@@ -81,7 +92,7 @@ export function ConfirmCard({
   const draftTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
     const t = window.setTimeout(() => {
-      studioPost<WpDetail>("pipeline/interaction-draft", {
+      postJson<WpDetail>("pipeline/interaction-draft", {
         id: view.id,
         interactionId: interaction.interactionId,
         selected: interaction.options[selectedIndex]?.id || "",
@@ -89,7 +100,7 @@ export function ConfirmCard({
       })
         .then((next) => {
           setDraftSaveFailed(false);
-          if (next && typeof next === "object" && "token" in next) onViewRefreshed?.(next);
+          refreshView(next);
         })
         // §8.5: a failed note save must never be swallowed silently.
         .catch(() => setDraftSaveFailed(true));
@@ -97,7 +108,7 @@ export function ConfirmCard({
     draftTimer.current = t;
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [note, selectedIndex, interaction.interactionId, view.id]);
+  }, [note, selectedIndex, interaction.interactionId, view.id, refreshView]);
 
   const submit = useCallback(
     async (optId: string, optKind: string) => {
@@ -122,7 +133,7 @@ export function ConfirmCard({
       // we can obtain — a slow user's submit must not die on a stale token.
       let submitToken = view.token;
       try {
-        const flushed = await studioPost<WpDetail>("pipeline/interaction-draft", {
+        const flushed = await postJson<WpDetail>("pipeline/interaction-draft", {
           id: view.id,
           interactionId: interaction.interactionId,
           selected: optId,
@@ -130,7 +141,7 @@ export function ConfirmCard({
         }).catch(() => null);
         if (flushed && typeof flushed === "object" && "token" in flushed) {
           submitToken = flushed.token;
-          onViewRefreshed?.(flushed);
+          refreshView(flushed);
         }
       } catch {
         /* draft flush is best-effort; submit below still uses the latest token */
@@ -146,7 +157,7 @@ export function ConfirmCard({
           version: interaction.version,
         };
         if (interaction.endpoint.endsWith("confirm-catalog") && catalog) payload.catalog = catalog;
-        const next = await studioPost<WpDetail>("pipeline/resolve-interaction", payload);
+        const next = await postJson<WpDetail>("pipeline/resolve-interaction", payload);
         notify(optKind === "revise" ? "已按附言生成新版，请确认新版" : "已提交确认");
         onAfterCardAction?.();
         // R1: pass the actual submitted kind/label so ChatView writes the
@@ -159,9 +170,8 @@ export function ConfirmCard({
         setError(err.message || "提交失败，请重试。");
         notify(err.message || "确认提交失败");
         try {
-          const { studioGet } = await import("@/lib/client");
-          const fresh = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(view.id)}`);
-          onViewRefreshed?.(fresh);
+          const fresh = await fetchDetail(queryClient, view.id);
+          refreshView(fresh);
           setError((prev) => `${prev} 已刷新到最新状态，可直接重试。`);
         } catch {
           /* keep the original error visible */
@@ -170,7 +180,7 @@ export function ConfirmCard({
         setSubmitting(false);
       }
     },
-    [interaction, view, note, riskConfirmed, submitting, catalog, onResolved, notify]
+    [interaction, view, note, riskConfirmed, submitting, catalog, onResolved, queryClient, refreshView]
   );
 
   const move = (dir: 1 | -1) => {

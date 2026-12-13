@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, ChevronDown, RefreshCw, Sparkles } from "lucide-react";
-import { studioGet, studioPost } from "@/lib/client";
+import { buildHash } from "@/lib/router";
+import { postJson, queryKeys, useTrendsQuery } from "@/lib/query";
+import { notify } from "@/lib/stores/ui";
 import { shortDate } from "@/lib/helpers";
 import {
   Badge,
@@ -26,48 +29,24 @@ export function TrendsView({
   trendId,
   navigate,
   navigateWithPrefill,
-  notify,
-  refreshTick,
 }: {
   trendId: string;
+  /** Receives buildHash(...) output (with "#"). */
   navigate: (hash: string) => void;
+  /** Receives buildHash(...) output (with "#") as first arg. */
   navigateWithPrefill?: (hash: string, text: string) => void;
-  notify: (msg: string) => void;
-  refreshTick: number;
 }) {
-  const [feed, setFeed] = useState<any>(null);
+  const queryClient = useQueryClient();
+  const trendsQuery = useTrendsQuery();
+  const feed = trendsQuery.data;
   const [tab, setTab] = useState<string>("current");
   const [category, setCategory] = useState<string>("全部领域");
   const [busyKey, setBusyKey] = useState<string>("");
   const [cfgOpen, setCfgOpen] = useState(false);
 
   const load = async () => {
-    const data = await studioGet("trends/list");
-    setFeed(data);
+    await queryClient.refetchQueries({ queryKey: queryKeys.trends });
   };
-
-  useEffect(() => {
-    load().catch((e) => notify(e.message));
-  }, [refreshTick]);
-
-  // D-M15: while a refresh is collecting, poll to a terminal state instead
-  // of leaving `refreshing` stuck forever.
-  useEffect(() => {
-    if (!feed?.refreshing) return;
-    let cancelled = false;
-    const timer = window.setInterval(async () => {
-      try {
-        const data = await studioGet("trends/list");
-        if (cancelled) return;
-        setFeed(data);
-        if (!data?.refreshing) window.clearInterval(timer);
-      } catch {}
-    }, 3000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, [feed?.refreshing]);
 
   if (!feed) {
     return <p className="text-sm text-muted-foreground">正在加载热点数据…</p>;
@@ -82,13 +61,14 @@ export function TrendsView({
   const handleAction = async (act: "adopt" | "ignore" | "restore", row: any) => {
     setBusyKey(row.id);
     try {
-      const res = await studioPost(`trends/${act}`, {
+      const res = await postJson(`trends/${act}`, {
         id: row.id,
         revision: row.decision_revision,
       });
       if (act === "adopt") {
         notify("已选为选题并启动自动规划");
-        navigate(`chat/${encodeURIComponent(res.topic_id)}`);
+        await queryClient.refetchQueries({ queryKey: queryKeys.trends }).catch(() => {});
+        navigate(buildHash({ section: "chat", subId: res.topic_id }));
       } else {
         notify(act === "ignore" ? "已移入忽略列表" : "已恢复到待筛选");
         await load();
@@ -106,7 +86,7 @@ export function TrendsView({
       return (
         <Card className="p-6">
           <p className="text-sm text-muted-foreground">未找到该热点条目。</p>
-          <Button variant="outline" size="sm" className="mt-3" onClick={() => navigate("trends")}>
+          <Button variant="outline" size="sm" className="mt-3" onClick={() => navigate(buildHash({ section: "trends" }))}>
             返回灵感与热点
           </Button>
         </Card>
@@ -114,7 +94,7 @@ export function TrendsView({
     }
     return (
       <div className="space-y-5">
-        <Button variant="ghost" size="sm" onClick={() => navigate("trends")}>
+        <Button variant="ghost" size="sm" onClick={() => navigate(buildHash({ section: "trends" }))}>
           <ArrowLeft className="h-4 w-4" /> 返回灵感与热点
         </Button>
         <Card className="overflow-hidden">
@@ -149,7 +129,7 @@ export function TrendsView({
               </div>
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 {row.status === "adopted" ? (
-                  <Button onClick={() => navigate(`chat/${encodeURIComponent(row.topic_id)}`)}>
+                  <Button onClick={() => navigate(buildHash({ section: "chat", subId: row.topic_id }))}>
                     进入对话创作 →
                   </Button>
                 ) : (
@@ -197,7 +177,7 @@ export function TrendsView({
             onClick={async () => {
               setBusyKey("@refresh");
               try {
-                await studioPost("trends/refresh", {});
+                await postJson("trends/refresh", {});
                 await load();
               } catch (e: any) {
                 notify(e.message);
@@ -238,7 +218,7 @@ export function TrendsView({
             <Card key={row.id} className="flex flex-col overflow-hidden">
               <button
                 type="button"
-                onClick={() => navigate(`trends/${encodeURIComponent(row.id)}`)}
+                onClick={() => navigate(buildHash({ section: "trends", subId: row.id }))}
                 className="h-44 w-full bg-muted overflow-hidden text-left"
               >
                 {row.thumbnail ? (
@@ -261,7 +241,7 @@ export function TrendsView({
                   <span className="text-[11px] text-muted-foreground">{row.source.split(" · ")[0]}</span>
                 </div>
                 <CardTitle className="mt-2 line-clamp-1">
-                  <a href={`#trends/${encodeURIComponent(row.id)}`} className="hover:underline">
+                  <a href={buildHash({ section: "trends", subId: row.id })} className="hover:underline">
                     {row.title}
                   </a>
                 </CardTitle>
@@ -277,7 +257,7 @@ export function TrendsView({
                   <Button
                     size="sm"
                     className="flex-1"
-                    onClick={() => navigate(`chat/${encodeURIComponent(row.topic_id)}`)}
+                    onClick={() => navigate(buildHash({ section: "chat", subId: row.topic_id }))}
                   >
                     进入对话 →
                   </Button>
@@ -314,8 +294,8 @@ export function TrendsView({
                       variant="outline"
                       onClick={() => {
                         const pre = `${row.idea || row.title} ${row.url || ""}`.trim();
-                        if (navigateWithPrefill) navigateWithPrefill("chat", pre);
-                        else navigate("chat");
+                        if (navigateWithPrefill) navigateWithPrefill(buildHash({ section: "chat" }), pre);
+                        else navigate(buildHash({ section: "chat" }));
                       }}
                     >
                       带到对话
@@ -338,7 +318,7 @@ export function TrendsView({
           </CollapsibleTrigger>
           <CollapsibleContent>
             <div className="border-t p-4">
-              <TrendSettingsForm feed={feed} onSaved={load} notify={notify} />
+              <TrendSettingsForm feed={feed} onSaved={load} />
             </div>
           </CollapsibleContent>
         </Card>
@@ -350,11 +330,9 @@ export function TrendsView({
 function TrendSettingsForm({
   feed,
   onSaved,
-  notify,
 }: {
   feed: any;
   onSaved: () => Promise<void>;
-  notify: (msg: string) => void;
 }) {
   const [sources, setSources] = useState<string[]>(feed.settings.sources);
   const [daily, setDaily] = useState<boolean>(feed.settings.daily);
@@ -376,7 +354,7 @@ function TrendSettingsForm({
         e.preventDefault();
         setSaving(true);
         try {
-          await studioPost("trends/settings", {
+          await postJson("trends/settings", {
             revision: feed.settings_revision,
             sources,
             daily,

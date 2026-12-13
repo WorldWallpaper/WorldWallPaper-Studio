@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from "react";
 import { ArrowLeft, Play, Search } from "lucide-react";
-import { studioGet, type WpSummary } from "@/lib/client";
+import type { WpSummary } from "@/lib/client";
+import { buildHash } from "@/lib/router";
+import { usePipelineListQuery } from "@/lib/query";
+import { notify } from "@/lib/stores/ui";
 import { humanBytes } from "@/lib/helpers";
 import {
   Badge,
@@ -20,23 +23,19 @@ import { DialogModal } from "@/components/ui/overlays";
 
 export function CatalogView({
   navigate,
-  notify,
-  refreshTick,
 }: {
+  /** Receives buildHash(...) output (with "#"). */
   navigate: (hash: string) => void;
-  notify: (msg: string) => void;
-  refreshTick: number;
 }) {
-  const [items, setItems] = useState<WpSummary[]>([]);
+  const listQuery = usePipelineListQuery();
+  const items: WpSummary[] = (listQuery.data?.items || []).filter((x) => x.stage === "archived");
   const [aspect, setAspect] = useState<string>("all");
   const [search, setSearch] = useState<string>("");
   const [simTarget, setSimTarget] = useState<WpSummary | null>(null);
 
   useEffect(() => {
-    studioGet<{ items: WpSummary[] }>("pipeline/list")
-      .then((res) => setItems(res.items.filter((x) => x.stage === "archived")))
-      .catch((e) => notify(e.message));
-  }, [refreshTick]);
+    if (listQuery.error) notify((listQuery.error as Error).message);
+  }, [listQuery.error]);
 
   const q = search.trim().toLowerCase();
   const filtered = items.filter((item) => {
@@ -57,7 +56,7 @@ export function CatalogView({
             已完成自动实测并确认标签与适配画面比例的正式壁纸资产（共 {items.length} 款）。
           </p>
         </div>
-        <Button variant="outline" size="sm" onClick={() => navigate("pipeline")}>
+        <Button variant="outline" size="sm" onClick={() => navigate(buildHash({ section: "pipeline" }))}>
           <ArrowLeft className="h-4 w-4" /> 返回在研壁纸库
         </Button>
       </div>
@@ -91,7 +90,7 @@ export function CatalogView({
             <Card key={item.id} className="flex flex-col overflow-hidden">
               <button
                 type="button"
-                onClick={() => navigate(`chat/${encodeURIComponent(item.id)}?stage=archived`)}
+                onClick={() => navigate(buildHash({ section: "chat", subId: item.id, query: { stage: "archived" } }))}
                 className="relative h-44 w-full bg-muted overflow-hidden text-left"
               >
                 {item.cover_url ? (
@@ -107,7 +106,7 @@ export function CatalogView({
               </button>
               <CardHeader className="pb-2.5">
                 <CardTitle className="line-clamp-1">
-                  <a href={`#chat/${encodeURIComponent(item.id)}?stage=archived`} className="hover:underline">
+                  <a href={buildHash({ section: "chat", subId: item.id, query: { stage: "archived" } })} className="hover:underline">
                     {item.title}
                   </a>
                 </CardTitle>
@@ -135,7 +134,7 @@ export function CatalogView({
                 ) : (
                   <span className="text-xs text-muted-foreground">原生渲染包</span>
                 )}
-                <Button size="sm" variant="ghost" onClick={() => navigate(`chat/${encodeURIComponent(item.id)}?stage=archived`)}>
+                <Button size="sm" variant="ghost" onClick={() => navigate(buildHash({ section: "chat", subId: item.id, query: { stage: "archived" } }))}>
                   标签与素材 →
                 </Button>
               </CardFooter>

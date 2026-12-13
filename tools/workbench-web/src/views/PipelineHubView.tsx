@@ -1,6 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ArrowUpRight, PackageCheck, Search } from "lucide-react";
-import { studioGet, type StageKey, type WpSummary } from "@/lib/client";
+import type { StageKey, WpSummary } from "@/lib/client";
+import { buildHash } from "@/lib/router";
+import { usePipelineListQuery } from "@/lib/query";
+import { notify } from "@/lib/stores/ui";
 import {
   Badge,
   Button,
@@ -40,40 +43,33 @@ function actionLabel(item: WpSummary): string {
 
 export function PipelineHubView({
   navigate,
-  notify,
-  refreshTick,
 }: {
+  /** Receives buildHash(...) output (with "#"). */
   navigate: (hash: string) => void;
-  notify: (msg: string) => void;
-  refreshTick: number;
 }) {
-  const [items, setItems] = useState<WpSummary[]>([]);
-  const [stacks, setStacks] = useState<Record<string, string>>({});
+  const listQuery = usePipelineListQuery();
+  const items: WpSummary[] = listQuery.data?.items || [];
+  const stacks: Record<string, string> = {};
+  for (const s of listQuery.data?.taxonomy?.render_stacks || []) {
+    stacks[s.id] = String(s.label).split(" + ")[0];
+  }
   const [tab, setTab] = useState<string>("decision");
-  // D-M11: only auto-switch to "all" before the user manually picks a tab;
-  // request sequence guard prevents slow stale list responses overwriting.
+  // Only auto-switch to "all" before the user manually picks a tab.
   const tabTouchedRef = useRef(false);
-  const loadSeqRef = useRef(0);
   const [search, setSearch] = useState<string>("");
 
   useEffect(() => {
-    const seq = ++loadSeqRef.current;
-    studioGet<{ items: WpSummary[]; taxonomy: any }>("pipeline/list")
-      .then((res) => {
-        if (seq !== loadSeqRef.current) return;
-        setItems(res.items);
-        const map: Record<string, string> = {};
-        for (const s of res.taxonomy?.render_stacks || []) {
-          map[s.id] = String(s.label).split(" + ")[0];
-        }
-        setStacks(map);
-        const active = res.items.filter((x) => x.stage !== "archived");
-        if (!tabTouchedRef.current && active.filter((x) => x.action_needed).length === 0 && active.length > 0) {
-          setTab("all");
-        }
-      })
-      .catch((e) => notify(e.message));
-  }, [refreshTick]);
+    if (listQuery.error) notify((listQuery.error as Error).message);
+  }, [listQuery.error]);
+
+  useEffect(() => {
+    if (!items.length) return;
+    const active = items.filter((x) => x.stage !== "archived");
+    if (!tabTouchedRef.current && active.filter((x) => x.action_needed).length === 0 && active.length > 0) {
+      setTab("all");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [listQuery.data]);
 
   const activeItems = items.filter((x) => x.stage !== "archived");
   const archivedCount = items.length - activeItems.length;
@@ -104,10 +100,10 @@ export function PipelineHubView({
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={() => navigate("trends")}>
+          <Button variant="outline" size="sm" onClick={() => navigate(buildHash({ section: "trends" }))}>
             去热点挑选题 <ArrowUpRight className="h-3.5 w-3.5" />
           </Button>
-          <Button variant="outline" size="sm" onClick={() => navigate("catalog")}>
+          <Button variant="outline" size="sm" onClick={() => navigate(buildHash({ section: "catalog" }))}>
             <PackageCheck className="h-3.5 w-3.5" /> 成品库 ({archivedCount})
           </Button>
         </div>
@@ -135,7 +131,7 @@ export function PipelineHubView({
       {filtered.length === 0 ? (
         <Card className="p-10 text-center text-sm text-muted-foreground">
           当前分组暂无待处理壁纸。去对话里说一句想法即可开始，或前往{" "}
-          <button type="button" className="underline font-medium text-foreground" onClick={() => navigate("trends")}>
+          <button type="button" className="underline font-medium text-foreground" onClick={() => navigate(buildHash({ section: "trends" }))}>
             灵感与热点
           </button>{" "}
           挑选。
@@ -145,7 +141,7 @@ export function PipelineHubView({
           {filtered.map((item) => (
             <Card
               key={item.id}
-              onClick={() => navigate(`chat/${encodeURIComponent(item.id)}?stage=${item.stage}`)}
+              onClick={() => navigate(buildHash({ section: "chat", subId: item.id, query: { stage: item.stage } }))}
               className="group flex cursor-pointer flex-col overflow-hidden transition-all hover:border-foreground/30 hover:shadow-md"
             >
               <div className="relative h-44 w-full bg-muted overflow-hidden">

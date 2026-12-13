@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ArrowUpRight, Flame, Layers, MessagesSquare, Moon, PackageCheck, RefreshCw, Sun } from "lucide-react";
-import { studioGet, type StageKey } from "@/lib/client";
+import { buildHash, parseHash, type SectionKey } from "@/lib/router";
+import { useSessionQuery } from "@/lib/query";
+import { useUiStore } from "@/lib/stores/ui";
 import { cn } from "@/lib/helpers";
 import { Button } from "@/components/ui/primitives";
 import { PipelineHubView } from "@/views/PipelineHubView";
@@ -8,8 +11,6 @@ import { TrendsView } from "@/views/TrendsView";
 import { CatalogView } from "@/views/CatalogView";
 import { SkillsView } from "@/views/SkillsView";
 import { ChatView } from "@/views/ChatView";
-
-type SectionKey = "chat" | "pipeline" | "trends" | "catalog" | "skills";
 
 const SECTION_LABELS: Record<SectionKey, string> = {
   chat: "对话创作",
@@ -19,60 +20,25 @@ const SECTION_LABELS: Record<SectionKey, string> = {
   skills: "技能与自进化",
 };
 
-interface ParsedRoute {
-  section: SectionKey;
-  subId: string;
-  query: Record<string, string>;
-}
-
-function parseRoute(hash: string): ParsedRoute {
-  const clean = (hash || "").replace(/^#/, "") || "chat";
-  const [pathPart, queryPart = ""] = clean.split("?");
-  const [rawSec, ...rest] = pathPart.split("/");
-  const query: Record<string, string> = {};
-  for (const pair of queryPart.split("&").filter(Boolean)) {
-    const [k, v = ""] = pair.split("=");
-    try {
-      query[decodeURIComponent(k)] = decodeURIComponent(v);
-    } catch {
-      query[k] = v;
-    }
-  }
-  // L3: malformed percent-encoding must not white-screen the app.
-  let subId = rest.join("/");
-  try {
-    subId = decodeURIComponent(subId);
-  } catch {
-    subId = rest.join("/");
-  }
-  // 旧深链兼容：#pipeline/<id> 落点对话视图对应作品；#skills/<id> 仍可达技能页。
-  if (rawSec === "pipeline" && subId) {
-    return { section: "chat", subId, query };
-  }
-  if (rawSec === "chat" || rawSec === "trends" || rawSec === "catalog" || rawSec === "skills") {
-    return { section: rawSec, subId, query };
-  }
-  if (rawSec === "pipeline") return { section: "pipeline", subId: "", query };
-  return { section: "chat", subId, query };
-}
-
 export function App() {
-  const [route, setRoute] = useState<ParsedRoute>(() => parseRoute(window.location.hash));
-  const [demo, setDemo] = useState<boolean>(false);
-  const [dark, setDark] = useState<boolean>(false);
-  const [toastMsg, setToastMsg] = useState<string>("");
-  const [refreshTick, setRefreshTick] = useState<number>(0);
-  const [prefill, setPrefill] = useState<string>("");
+  const queryClient = useQueryClient();
+  const dark = useUiStore((st) => st.dark);
+  const toastMsg = useUiStore((st) => st.toastMsg);
+  const setDark = useUiStore((st) => st.setDark);
+  const setToastMsg = useUiStore((st) => st.setToastMsg);
+  const setPrefill = useUiStore((st) => st.setPrefill);
+  const consumePrefill = useUiStore((st) => st.consumePrefill);
+  const prefill = useUiStore((st) => st.prefill);
+  const [route, setRoute] = React.useState(() => parseHash(window.location.hash));
+  const sessionQuery = useSessionQuery();
+  const demo = Boolean(sessionQuery.data?.demo);
 
   useEffect(() => {
     const onHash = () => {
-      setRoute(parseRoute(window.location.hash));
+      setRoute(parseHash(window.location.hash));
       window.scrollTo(0, 0);
     };
     window.addEventListener("hashchange", onHash);
-    studioGet<{ demo: boolean }>("session")
-      .then((s) => setDemo(Boolean(s.demo)))
-      .catch(() => {});
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
@@ -84,24 +50,26 @@ export function App() {
     if (!toastMsg) return;
     const t = window.setTimeout(() => setToastMsg(""), 4200);
     return () => window.clearTimeout(t);
-  }, [toastMsg]);
+  }, [toastMsg, setToastMsg]);
 
+  // Half-protocol (plan §3.1): callers pass buildHash(...) output WITH "#".
+  // Normalize to exactly one leading "#" for the same-hash comparison.
   const navigate = (nextHash: string) => {
-    const formatted = "#" + nextHash.replace(/^#/, "");
+    const formatted = "#" + nextHash.replace(/^#+/, "");
     if (window.location.hash === formatted) {
-      setRefreshTick((n) => n + 1);
-      setRoute(parseRoute(formatted));
+      void queryClient.invalidateQueries();
+      setRoute(parseHash(formatted));
     } else {
       window.location.hash = formatted;
     }
   };
 
-  const navigateWithPrefill = (hash: string, text: string) => {
-    // §10.2: prefill must NOT remount ChatView (it destroyed the live scene);
-    // deliver it through the stable prop channel instead and let ChatView
+  const navigateWithPrefill = (hashWithSharp: string, text: string) => {
+    // prefill must NOT remount ChatView (it destroyed the live scene);
+    // deliver it through the stable store channel instead and let ChatView
     // apply the empty/conflict rules.
     setPrefill(text);
-    navigate(hash);
+    navigate(hashWithSharp);
   };
 
   const navItems: { key: SectionKey; label: string; icon: React.ReactNode }[] = [
@@ -113,7 +81,6 @@ export function App() {
 
   const activeNav: SectionKey =
     route.section === "chat" && route.subId ? "chat" : route.section === "skills" ? "chat" : route.section;
-  const stageHint = (route.query.stage as StageKey) || undefined;
   const skillHint = route.query.skill || undefined;
 
   return (
@@ -132,7 +99,7 @@ export function App() {
             return (
               <a
                 key={item.key}
-                href={`#${item.key}`}
+                href={buildHash({ section: item.key })}
                 aria-current={active ? "page" : undefined}
                 className={cn(
                   "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap",
@@ -151,7 +118,7 @@ export function App() {
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
               {demo ? "隔离演示项目" : "本地项目"}
             </span>
-            <Button type="button" variant="ghost" size="icon" onClick={() => setDark((d) => !d)} title="切换深浅色主题">
+            <Button type="button" variant="ghost" size="icon" onClick={() => setDark(!dark)} title="切换深浅色主题">
               {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </Button>
           </div>
@@ -172,7 +139,7 @@ export function App() {
                 独立模拟器 <ArrowUpRight className="h-3 w-3" />
               </a>
             </Button>
-            <Button variant="outline" size="xs" onClick={() => setRefreshTick((t) => t + 1)} title="重新读取本地项目状态">
+            <Button variant="outline" size="xs" onClick={() => void queryClient.invalidateQueries()} title="重新读取本地项目状态">
               <RefreshCw className="h-3 w-3" /> 刷新
             </Button>
           </div>
@@ -183,21 +150,18 @@ export function App() {
             <ChatView
               wid={route.subId || undefined}
               navigate={navigate}
-              notify={setToastMsg}
-              refreshTick={refreshTick}
               prefill={prefill}
-              stageHint={stageHint}
               skillHint={skillHint}
-              onConsumePrefill={() => setPrefill("")}
+              onConsumePrefill={consumePrefill}
             />
           ) : route.section === "pipeline" ? (
-            <PipelineHubView navigate={navigate} notify={setToastMsg} refreshTick={refreshTick} />
+            <PipelineHubView navigate={navigate} />
           ) : route.section === "trends" ? (
-            <TrendsView trendId={route.subId} navigate={navigate} navigateWithPrefill={navigateWithPrefill} notify={setToastMsg} refreshTick={refreshTick} />
+            <TrendsView trendId={route.subId} navigate={navigate} navigateWithPrefill={navigateWithPrefill} />
           ) : route.section === "catalog" ? (
-            <CatalogView navigate={navigate} notify={setToastMsg} refreshTick={refreshTick} />
+            <CatalogView navigate={navigate} />
           ) : (
-            <SkillsView skillId={route.subId} navigate={navigate} notify={setToastMsg} refreshTick={refreshTick} />
+            <SkillsView skillId={route.subId} navigate={navigate} />
           )}
         </main>
       </div>

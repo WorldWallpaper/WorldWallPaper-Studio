@@ -15,15 +15,11 @@ import {
   Wifi,
   X,
 } from "lucide-react";
-import {
-  studioGet,
-  studioPost,
-  type ChatScope,
-  type StageKey,
-  type WpAttributes,
-  type WpCatalog,
-  type WpDetail,
-} from "@/lib/client";
+import { useQueryClient } from "@tanstack/react-query";
+import type { ChatScope, StageKey, WpAttributes, WpCatalog, WpDetail } from "@/lib/client";
+import { buildHash } from "@/lib/router";
+import { adoptDetail, fetchDetail, postJson, queryKeys, studioGetForBrief, useAdbDevicesQuery, useLiveDetail } from "@/lib/query";
+import { notify } from "@/lib/stores/ui";
 import { cn, encodeLocalFile, humanBytes, resolveMedia, viewportCaption } from "@/lib/helpers";
 import {
   Badge,
@@ -59,19 +55,16 @@ const STAGE_ORDER: Record<StageKey, number> = {
 export function PipelineDetailView({
   wid,
   navigate,
-  notify,
-  refreshTick,
   onDrawerPaddingChange,
-  onViewUpdated,
 }: {
   wid: string;
+  /** Receives buildHash(...) output (with "#"). */
   navigate: (hash: string) => void;
-  notify: (msg: string) => void;
-  refreshTick: number;
   onDrawerPaddingChange?: (mode: "none" | "side" | "wide") => void;
-  onViewUpdated?: (view: WpDetail) => void;
 }) {
-  const [view, setView] = useState<WpDetail | null>(null);
+  const queryClient = useQueryClient();
+  const detailQuery = useLiveDetail(wid);
+  const view: WpDetail | null = detailQuery.data ?? null;
   const [step, setStep] = useState<StageKey | null>(null);
   const [simOpen, setSimOpen] = useState<boolean>(false);
   const [zoomItem, setZoomItem] = useState<{ title: string; url: string } | null>(null);
@@ -79,9 +72,6 @@ export function PipelineDetailView({
   const [jobFilter, setJobFilter] = useState<string>("all");
   const [jobQuery, setJobQuery] = useState<string>("");
   const flushRef = useRef<(() => Promise<void>) | undefined>(undefined);
-  // D-M11: monotonic request sequence so slow stale responses cannot roll
-  // back newer state (load + poll share the guard).
-  const loadSeqRef = useRef(0);
 
   // D-M10: flush unsaved planning edits on unmount/step change instead of
   // silently dropping them (previously flushRef was written, never called).
@@ -91,53 +81,39 @@ export function PipelineDetailView({
     };
   }, [step]);
 
-  const applyView = (next: WpDetail) => {
-    setView(next);
-    onViewUpdated?.(next);
-  };
+  // Data writes go straight through adoptDetail (plan stage 4: no dual-write
+  // forwarding layer); the retry button refetches via fetchDetail directly.
 
-  const load = async (targetStep?: StageKey) => {
-    const seq = ++loadSeqRef.current;
-    const data = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(wid)}`);
-    if (seq !== loadSeqRef.current) return; // D-M11: stale response
-    // M15: initial load goes through applyView so the parent view/token in
-    // ChatView never goes stale (previously setView bypassed onViewUpdated).
-    applyView(data);
-    setStep((prev) => targetStep || prev || data.record.stage);
-  };
+  // Step sync (plan §4.3 B3): reset on wid change; follow only when the
+  // server stage truly changes (manual step never overridden by polling).
+  const prevStageRef = useRef<StageKey | undefined>(undefined);
+  const prevWidRef = useRef<string>("");
+  useEffect(() => {
+    if (prevWidRef.current !== wid) {
+      prevWidRef.current = wid;
+      prevStageRef.current = undefined;
+      setStep(null);
+    }
+    const stage = detailQuery.data?.record.stage;
+    if (!stage) return;
+    if (prevStageRef.current !== stage) {
+      const first = prevStageRef.current === undefined;
+      prevStageRef.current = stage;
+      setStep((prev) => (first ? prev || stage : stage));
+    }
+  }, [wid, detailQuery.data?.record.stage]);
 
   useEffect(() => {
-    setStep(null);
-    load().catch((e) => notify(e.message));
-  }, [wid, refreshTick]);
+    if (detailQuery.isError && detailQuery.error) {
+      notify((detailQuery.error as Error).message);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detailQuery.isError]);
 
   useEffect(() => {
     onDrawerPaddingChange?.("none");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
-
-  // Live poll while any background job or chat thread is running
-  useEffect(() => {
-    if (!view) return;
-    const rec = view.record;
-    const running =
-      view.thread_running ||
-      ["draft", "concept", "build"].some((k) => rec.jobs[k as "draft"]?.status === "running");
-    if (!running) return;
-    const timer = window.setInterval(async () => {
-      try {
-        const seq = ++loadSeqRef.current;
-        const fresh = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(wid)}`);
-        if (seq !== loadSeqRef.current) return;
-        if (fresh.token !== view.token) {
-          applyView(fresh);
-          if (fresh.record.stage !== view.record.stage) {
-            setStep(fresh.record.stage);
-          }
-        }
-      } catch {}
-    }, 1600);
-    return () => window.clearInterval(timer);
-  }, [view?.token, view?.thread_running, wid]);
 
   if (!view) {
     return <p className="text-sm text-muted-foreground">正在加载壁纸详情…</p>;
@@ -148,7 +124,7 @@ export function PipelineDetailView({
   const currentStep = step || activeStage;
   const activeIdx = STAGE_ORDER[activeStage];
   const defaultScope: ChatScope = currentStep === "archived" ? "tagging" : currentStep;
-  const openChat = () => navigate(`chat/${encodeURIComponent(wid)}`);
+  const openChat = () => navigate(buildHash({ section: "chat", subId: wid }));
   const jobRows = (view.job_history || []).filter((r) => {
     if (jobFilter !== "all" && r.status !== jobFilter) return false;
     const q = jobQuery.trim().toLowerCase();
@@ -163,7 +139,7 @@ export function PipelineDetailView({
         <div className="flex items-center gap-2 text-xs text-muted-foreground">
           <button
             type="button"
-            onClick={() => navigate(activeStage === "archived" ? "catalog" : "pipeline")}
+            onClick={() => navigate(buildHash({ section: activeStage === "archived" ? "catalog" : "pipeline" }))}
             className="inline-flex items-center gap-1 hover:text-foreground"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
@@ -193,12 +169,12 @@ export function PipelineDetailView({
                 onClick={async () => {
                   if (!window.confirm("退回此阶段将清除相应确认态（规划/概念图需重新确认），确定？")) return;
                   try {
-                    const next = await studioPost<WpDetail>("pipeline/reopen-stage", {
+                    const next = await postJson<WpDetail>("pipeline/reopen-stage", {
                       id: wid,
                       token: view.token,
                       stage: currentStep,
                     });
-                    applyView(next);
+                    adoptDetail(queryClient, next);
                     setStep(currentStep);
                     notify("已退回该阶段，确认态已清除");
                   } catch (e: any) {
@@ -226,7 +202,7 @@ export function PipelineDetailView({
             </span>
           );
         })}
-        <button type="button" className="ml-auto text-xs underline text-muted-foreground hover:text-foreground" onClick={() => navigate(`chat/${encodeURIComponent(wid)}`)}>在对话中查看时间线 →</button>
+        <button type="button" className="ml-auto text-xs underline text-muted-foreground hover:text-foreground" onClick={() => navigate(buildHash({ section: "chat", subId: wid }))}>在对话中查看时间线 →</button>
       </div>
 
       {view.context_usage ? (
@@ -241,52 +217,48 @@ export function PipelineDetailView({
             flushRef.current = fn;
           }}
           onUpdated={(v, nextStep) => {
-            applyView(v);
+            adoptDetail(queryClient, v);
             if (nextStep) setStep(nextStep);
           }}
           onOpenChat={openChat}
-          notify={notify}
         />
       ) : currentStep === "concept" ? (
         <ConceptStage
           view={view}
           onUpdated={(v, nextStep) => {
-            applyView(v);
+            adoptDetail(queryClient, v);
             if (nextStep) setStep(nextStep);
           }}
           onOpenChat={openChat}
           onZoom={(title, url) => setZoomItem({ title, url })}
           onViewBrief={async () => {
-            const res = await studioGet<{ text: string }>(`pipeline/brief?id=${encodeURIComponent(wid)}&kind=concept`);
+            const res = await studioGetForBrief<{ text: string }>(`pipeline/brief?id=${encodeURIComponent(wid)}&kind=concept`);
             setBriefModal({ title: "概念图制作指令稿", text: res.text });
           }}
-          notify={notify}
         />
       ) : currentStep === "implementation" ? (
         <ImplementationStage
           view={view}
           onUpdated={(v, nextStep) => {
-            applyView(v);
+            adoptDetail(queryClient, v);
             if (nextStep) setStep(nextStep);
           }}
           onOpenSim={() => setSimOpen(true)}
           onOpenChat={openChat}
           onZoom={(title, url) => setZoomItem({ title, url })}
           onViewBrief={async () => {
-            const res = await studioGet<{ text: string }>(`pipeline/brief?id=${encodeURIComponent(wid)}&kind=development`);
+            const res = await studioGetForBrief<{ text: string }>(`pipeline/brief?id=${encodeURIComponent(wid)}&kind=development`);
             setBriefModal({ title: "开发交接规格单", text: res.text });
           }}
-          notify={notify}
         />
       ) : currentStep === "tagging" ? (
         <TaggingStage
           view={view}
           onUpdated={(v, nextStep) => {
-            applyView(v);
+            adoptDetail(queryClient, v);
             if (nextStep) setStep(nextStep);
           }}
           onOpenChat={openChat}
-          notify={notify}
         />
       ) : (
         <ArchivedStage
@@ -320,11 +292,11 @@ export function PipelineDetailView({
               {r.status === "failed" ? (
                 <>
                   <Button type="button" size="xs" variant="ghost" onClick={() => { try { navigator.clipboard.writeText(r.error || r.detail || ""); notify("错误已复制"); } catch { notify("复制失败，请手动选中错误文本"); } }}>复制错误</Button>
-                  <Button type="button" size="xs" variant="outline" onClick={() => load().catch((e) => notify(e.message))}>重试</Button>
+                  <Button type="button" size="xs" variant="outline" onClick={() => fetchDetail(queryClient, wid).then((d) => adoptDetail(queryClient, d)).catch((e) => notify(e.message))}>重试</Button>
                 </>
               ) : null}
               {r.status === "queued" && r.id.startsWith("queue:") ? (
-                <Button type="button" size="xs" variant="ghost" onClick={async () => { const qid = r.id.slice(6); const next = await studioPost<WpDetail>("pipeline/queue-remove", { id: wid, queue_id: qid }); applyView(next); notify("队列项已移除"); }}>移除</Button>
+                <Button type="button" size="xs" variant="ghost" onClick={async () => { const qid = r.id.slice(6); const next = await postJson<WpDetail>("pipeline/queue-remove", { id: wid, queue_id: qid }); adoptDetail(queryClient, next); notify("队列项已移除"); }}>移除</Button>
               ) : null}
             </div>
           ))}
@@ -378,13 +350,11 @@ function PlanningStage({
   registerFlush,
   onUpdated,
   onOpenChat,
-  notify,
 }: {
   view: WpDetail;
   registerFlush: (fn: () => Promise<void>) => void;
   onUpdated: (v: WpDetail, next?: StageKey) => void;
   onOpenChat: () => void;
-  notify: (m: string) => void;
 }) {
   const rec = view.record;
   const tax = view.taxonomy;
@@ -400,8 +370,8 @@ function PlanningStage({
   const [saving, setSaving] = useState(false);
 
   // D-M9: when the user has unsaved edits, a poll/server refresh must not
-  // clobber the form. Skip syncing fields while dirty (the parent view/token
-  // still advances via applyView); clear dirty only on explicit save.
+  // clobber the form. Skip syncing fields while dirty (the shared detail
+  // cache/token still advances via adoptDetail); clear dirty only on save.
   useEffect(() => {
     if (dirty) return;
     setAttrs(rec.attributes);
@@ -428,7 +398,7 @@ function PlanningStage({
   useEffect(() => {
     registerFlush(async () => {
       if (!dirty) return;
-      const saved = await studioPost<WpDetail>("pipeline/save-plan", {
+      const saved = await postJson<WpDetail>("pipeline/save-plan", {
         id: view.id,
         token: view.token,
         ...buildPayload(),
@@ -460,7 +430,7 @@ function PlanningStage({
               variant="destructive"
               onClick={async () => {
                 try {
-                  const updated = await studioPost<WpDetail>("pipeline/cancel-turn", { id: view.id });
+                  const updated = await postJson<WpDetail>("pipeline/cancel-turn", { id: view.id });
                   onUpdated(updated);
                   notify("已终止当前规划任务");
                 } catch (e: any) {
@@ -676,7 +646,7 @@ function PlanningStage({
                 onClick={async () => {
                   setSaving(true);
                   try {
-                    const saved = await studioPost<WpDetail>("pipeline/save-plan", {
+                    const saved = await postJson<WpDetail>("pipeline/save-plan", {
                       id: view.id,
                       token: view.token,
                       ...buildPayload(),
@@ -818,7 +788,7 @@ function PlanningStage({
                       if (!f) return;
                       try {
                         const content = await encodeLocalFile(f);
-                        const next = await studioPost<WpDetail>("pipeline/upload-reference", {
+                        const next = await postJson<WpDetail>("pipeline/upload-reference", {
                           id: view.id,
                           token: view.token,
                           title: f.name,
@@ -841,7 +811,7 @@ function PlanningStage({
                   e.preventDefault();
                   if (!refUrl.trim()) return;
                   try {
-                    const next = await studioPost<WpDetail>("pipeline/add-reference", {
+                    const next = await postJson<WpDetail>("pipeline/add-reference", {
                       id: view.id,
                       token: view.token,
                       url: refUrl.trim(),
@@ -900,7 +870,7 @@ function PlanningStage({
                           variant="ghost"
                           size="icon"
                           onClick={async () => {
-                            const next = await studioPost<WpDetail>("pipeline/remove-reference", {
+                            const next = await postJson<WpDetail>("pipeline/remove-reference", {
                               id: view.id,
                               token: view.token,
                               index: idx,
@@ -935,12 +905,12 @@ function PlanningStage({
           onClick={async () => {
             setSaving(true);
             try {
-              const saved = await studioPost<WpDetail>("pipeline/save-plan", {
+              const saved = await postJson<WpDetail>("pipeline/save-plan", {
                 id: view.id,
                 token: view.token,
                 ...buildPayload(),
               });
-              const approved = await studioPost<WpDetail>("pipeline/approve-plan", {
+              const approved = await postJson<WpDetail>("pipeline/approve-plan", {
                 id: view.id,
                 token: saved.token,
               });
@@ -967,14 +937,12 @@ function ConceptStage({
   onOpenChat,
   onZoom,
   onViewBrief,
-  notify,
 }: {
   view: WpDetail;
   onUpdated: (v: WpDetail, next?: StageKey) => void;
   onOpenChat: () => void;
   onZoom: (title: string, url: string) => void;
   onViewBrief: () => void;
-  notify: (m: string) => void;
 }) {
   const rec = view.record;
   const job = rec.jobs.concept;
@@ -1004,7 +972,7 @@ function ConceptStage({
               variant="destructive"
               onClick={async () => {
                 try {
-                  const updated = await studioPost<WpDetail>("pipeline/cancel-turn", { id: view.id });
+                  const updated = await postJson<WpDetail>("pipeline/cancel-turn", { id: view.id });
                   onUpdated(updated);
                   notify("已终止当前制图任务");
                 } catch (e: any) {
@@ -1073,7 +1041,7 @@ function ConceptStage({
                         onClick={async () => {
                           setBusy(true);
                           try {
-                            const next = await studioPost<WpDetail>("pipeline/generate-concept", {
+                            const next = await postJson<WpDetail>("pipeline/generate-concept", {
                               id: view.id,
                               token: view.token,
                               role: c.role,
@@ -1110,7 +1078,7 @@ function ConceptStage({
                   onClick={async () => {
                     setBusy(true);
                     try {
-                      const next = await studioPost<WpDetail>("pipeline/generate-concept", {
+                      const next = await postJson<WpDetail>("pipeline/generate-concept", {
                         id: view.id,
                         token: view.token,
                       });
@@ -1155,7 +1123,7 @@ function ConceptStage({
                             if (!f) return;
                             try {
                               const content = await encodeLocalFile(f);
-                              const next = await studioPost<WpDetail>("pipeline/upload-concept", {
+                              const next = await postJson<WpDetail>("pipeline/upload-concept", {
                                 id: view.id,
                                 token: view.token,
                                 role,
@@ -1196,7 +1164,7 @@ function ConceptStage({
           onClick={async () => {
             setBusy(true);
             try {
-              const next = await studioPost<WpDetail>("pipeline/approve-concept", {
+              const next = await postJson<WpDetail>("pipeline/approve-concept", {
                 id: view.id,
                 token: view.token,
               });
@@ -1224,7 +1192,6 @@ function ImplementationStage({
   onOpenChat,
   onZoom,
   onViewBrief,
-  notify,
 }: {
   view: WpDetail;
   onUpdated: (v: WpDetail, next?: StageKey) => void;
@@ -1232,15 +1199,16 @@ function ImplementationStage({
   onOpenChat: () => void;
   onZoom: (title: string, url: string) => void;
   onViewBrief: () => void;
-  notify: (m: string) => void;
 }) {
+  const queryClient = useQueryClient();
   const rec = view.record;
   const deliv = rec.delivery;
   const sim = view.checks_detail?.simulator || {};
   const dev = view.checks_detail?.device || {};
   const [runningMode, setRunningMode] = useState<string>("");
   const [manualOpen, setManualOpen] = useState(false);
-  const [adbDevices, setAdbDevices] = useState<{ serial: string; model: string; wireless: boolean }[]>([]);
+  const adbQuery = useAdbDevicesQuery();
+  const adbDevices = adbQuery.data?.devices || [];
   const [selectedSerial, setSelectedSerial] = useState<string>("");
   const [wifiOpen, setWifiOpen] = useState(false);
   const [wifiAddr, setWifiAddr] = useState("");
@@ -1248,20 +1216,16 @@ function ImplementationStage({
   const [pairCode, setPairCode] = useState("");
 
   const refreshDevices = () => {
-    studioGet<{ devices: { serial: string; model: string; wireless: boolean }[] }>("pipeline/adb-devices")
-      .then((res) => {
-        const list = res.devices || [];
-        setAdbDevices(list);
-        if (list.length > 0 && !list.some((d) => d.serial === selectedSerial)) {
-          setSelectedSerial(list[0].serial);
-        }
-      })
-      .catch(() => {});
+    void adbQuery.refetch();
   };
 
+  // Keep a valid default selection when the device list arrives/changes.
   useEffect(() => {
-    refreshDevices();
-  }, [view.id]);
+    if (adbDevices.length > 0 && !adbDevices.some((d) => d.serial === selectedSerial)) {
+      setSelectedSerial(adbDevices[0].serial);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [adbQuery.data]);
 
   const readyForTagging =
     deliv.verified &&
@@ -1277,7 +1241,7 @@ function ImplementationStage({
   const runCheck = async (mode: "simulator" | "device") => {
     setRunningMode(mode);
     try {
-      const fresh = await studioPost<WpDetail>("pipeline/run-check", {
+      const fresh = await postJson<WpDetail>("pipeline/run-check", {
         id: view.id,
         mode,
         retry: true,
@@ -1310,7 +1274,7 @@ function ImplementationStage({
               variant="destructive"
               onClick={async () => {
                 try {
-                  const updated = await studioPost<WpDetail>("pipeline/cancel-turn", { id: view.id });
+                  const updated = await postJson<WpDetail>("pipeline/cancel-turn", { id: view.id });
                   onUpdated(updated);
                   notify("已终止当前编码任务");
                 } catch (e: any) {
@@ -1352,7 +1316,7 @@ function ImplementationStage({
                     size="sm"
                     variant="outline"
                     onClick={async () => {
-                      const fresh = await studioPost<WpDetail>("pipeline/rescan-delivery", { id: view.id });
+                      const fresh = await postJson<WpDetail>("pipeline/rescan-delivery", { id: view.id });
                       onUpdated(fresh);
                       notify("已重新扫描本地产物");
                     }}
@@ -1371,7 +1335,7 @@ function ImplementationStage({
                     size="sm"
                     variant="outline"
                     onClick={async () => {
-                      const fresh = await studioPost<WpDetail>("pipeline/rescan-delivery", { id: view.id });
+                      const fresh = await postJson<WpDetail>("pipeline/rescan-delivery", { id: view.id });
                       onUpdated(fresh);
                       notify("已扫描工作树目录");
                     }}
@@ -1391,7 +1355,7 @@ function ImplementationStage({
                           if (!f) return;
                           try {
                             const content = await encodeLocalFile(f);
-                            const fresh = await studioPost<WpDetail>("pipeline/upload-package", {
+                            const fresh = await postJson<WpDetail>("pipeline/upload-package", {
                               id: view.id,
                               token: view.token,
                               content,
@@ -1533,12 +1497,12 @@ function ImplementationStage({
                   if (!wifiAddr.trim()) return;
                   setRunningMode("wifi");
                   try {
-                    const res = await studioPost<{ message: string; devices: any[] }>("pipeline/adb-connect", {
+                    const res = await postJson<{ message: string; devices: any[] }>("pipeline/adb-connect", {
                       address: wifiAddr.trim(),
                       pair_address: pairAddr.trim(),
                       pair_code: pairCode.trim(),
                     });
-                    setAdbDevices(res.devices || []);
+                    queryClient.setQueryData(queryKeys.adbDevices, { devices: res.devices || [] });
                     if (res.devices?.[0]) setSelectedSerial(res.devices[0].serial);
                     setWifiOpen(false);
                     notify(res.message || "无线调试已连接");
@@ -1591,7 +1555,7 @@ function ImplementationStage({
                 onClick={async () => {
                   setRunningMode("push");
                   try {
-                    const res = await studioPost<{ pushed: { device: string } }>("pipeline/push-device", {
+                    const res = await postJson<{ pushed: { device: string } }>("pipeline/push-device", {
                       id: view.id,
                       serial: selectedSerial,
                     });
@@ -1657,7 +1621,7 @@ function ImplementationStage({
                       if (!f) return;
                       try {
                         const content = await encodeLocalFile(f);
-                        const fresh = await studioPost<WpDetail>("pipeline/upload-package", {
+                        const fresh = await postJson<WpDetail>("pipeline/upload-package", {
                           id: view.id,
                           token: view.token,
                           content,
@@ -1679,7 +1643,7 @@ function ImplementationStage({
                   variant="secondary"
                   size="xs"
                   onClick={async () => {
-                    const next = await studioPost<WpDetail>("pipeline/manual-override", {
+                    const next = await postJson<WpDetail>("pipeline/manual-override", {
                       id: view.id,
                       token: view.token,
                       status: "passed",
@@ -1717,12 +1681,10 @@ function TaggingStage({
   view,
   onUpdated,
   onOpenChat,
-  notify,
 }: {
   view: WpDetail;
   onUpdated: (v: WpDetail, next?: StageKey) => void;
   onOpenChat: () => void;
-  notify: (m: string) => void;
 }) {
   const sim = view.checks_detail?.simulator || {};
   const [cat, setCat] = useState<WpCatalog>(view.record.catalog);
@@ -1907,7 +1869,7 @@ function TaggingStage({
                   finalTags[k] = [...finalTags[k], pending];
                 }
               }
-              const archived = await studioPost<WpDetail>("pipeline/confirm-catalog", {
+              const archived = await postJson<WpDetail>("pipeline/confirm-catalog", {
                 id: view.id,
                 token: view.token,
                 catalog: { ...cat, tags: finalTags },
