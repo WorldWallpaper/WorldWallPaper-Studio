@@ -40,7 +40,6 @@ import {
   Textarea,
 } from "@/components/ui/primitives";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger, DialogModal } from "@/components/ui/overlays";
-import { ChatDrawerDock } from "./ChatDrawerDock";
 
 const STEPS: { id: StageKey; num: string; label: string }[] = [
   { id: "planning", num: "1", label: "规划与属性" },
@@ -63,38 +62,58 @@ export function PipelineDetailView({
   notify,
   refreshTick,
   onDrawerPaddingChange,
+  onViewUpdated,
 }: {
   wid: string;
   navigate: (hash: string) => void;
   notify: (msg: string) => void;
   refreshTick: number;
-  onDrawerPaddingChange: (mode: "none" | "side" | "wide") => void;
+  onDrawerPaddingChange?: (mode: "none" | "side" | "wide") => void;
+  onViewUpdated?: (view: WpDetail) => void;
 }) {
   const [view, setView] = useState<WpDetail | null>(null);
   const [step, setStep] = useState<StageKey | null>(null);
-  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
-  const [drawerWide, setDrawerWide] = useState<boolean>(false);
   const [simOpen, setSimOpen] = useState<boolean>(false);
   const [zoomItem, setZoomItem] = useState<{ title: string; url: string } | null>(null);
   const [briefModal, setBriefModal] = useState<{ title: string; text: string } | null>(null);
+  const [jobFilter, setJobFilter] = useState<string>("all");
+  const [jobQuery, setJobQuery] = useState<string>("");
   const flushRef = useRef<(() => Promise<void>) | undefined>(undefined);
+  // D-M11: monotonic request sequence so slow stale responses cannot roll
+  // back newer state (load + poll share the guard).
+  const loadSeqRef = useRef(0);
+
+  // D-M10: flush unsaved planning edits on unmount/step change instead of
+  // silently dropping them (previously flushRef was written, never called).
+  useEffect(() => {
+    return () => {
+      flushRef.current?.().catch(() => {});
+    };
+  }, [step]);
+
+  const applyView = (next: WpDetail) => {
+    setView(next);
+    onViewUpdated?.(next);
+  };
 
   const load = async (targetStep?: StageKey) => {
+    const seq = ++loadSeqRef.current;
     const data = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(wid)}`);
-    setView(data);
+    if (seq !== loadSeqRef.current) return; // D-M11: stale response
+    // M15: initial load goes through applyView so the parent view/token in
+    // ChatView never goes stale (previously setView bypassed onViewUpdated).
+    applyView(data);
     setStep((prev) => targetStep || prev || data.record.stage);
   };
 
   useEffect(() => {
     setStep(null);
-    setDrawerOpen(false);
     load().catch((e) => notify(e.message));
   }, [wid, refreshTick]);
 
   useEffect(() => {
-    onDrawerPaddingChange(!drawerOpen ? "none" : drawerWide ? "wide" : "side");
-    return () => onDrawerPaddingChange("none");
-  }, [drawerOpen, drawerWide]);
+    onDrawerPaddingChange?.("none");
+  }, []);
 
   // Live poll while any background job or chat thread is running
   useEffect(() => {
@@ -106,9 +125,11 @@ export function PipelineDetailView({
     if (!running) return;
     const timer = window.setInterval(async () => {
       try {
+        const seq = ++loadSeqRef.current;
         const fresh = await studioGet<WpDetail>(`pipeline/detail?id=${encodeURIComponent(wid)}`);
+        if (seq !== loadSeqRef.current) return;
         if (fresh.token !== view.token) {
-          setView(fresh);
+          applyView(fresh);
           if (fresh.record.stage !== view.record.stage) {
             setStep(fresh.record.stage);
           }
@@ -127,6 +148,13 @@ export function PipelineDetailView({
   const currentStep = step || activeStage;
   const activeIdx = STAGE_ORDER[activeStage];
   const defaultScope: ChatScope = currentStep === "archived" ? "tagging" : currentStep;
+  const openChat = () => navigate(`chat/${encodeURIComponent(wid)}`);
+  const jobRows = (view.job_history || []).filter((r) => {
+    if (jobFilter !== "all" && r.status !== jobFilter) return false;
+    const q = jobQuery.trim().toLowerCase();
+    if (!q) return true;
+    return `${r.label} ${r.detail || ""}`.toLowerCase().includes(q);
+  });
 
   return (
     <div className="space-y-6">
@@ -139,7 +167,7 @@ export function PipelineDetailView({
             className="inline-flex items-center gap-1 hover:text-foreground"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            {activeStage === "archived" ? "成品壁纸库" : "创作流水线"}
+            {activeStage === "archived" ? "成品壁纸库" : "在研壁纸库"}
           </button>
           <span>/</span>
           <code className="rounded bg-muted px-1.5 py-0.5">{wid}</code>
@@ -161,16 +189,18 @@ export function PipelineDetailView({
               <Button
                 variant="secondary"
                 size="sm"
+                title="将清除相应确认态，重新进入该阶段"
                 onClick={async () => {
+                  if (!window.confirm("退回此阶段将清除相应确认态（规划/概念图需重新确认），确定？")) return;
                   try {
                     const next = await studioPost<WpDetail>("pipeline/reopen-stage", {
                       id: wid,
                       token: view.token,
                       stage: currentStep,
                     });
-                    setView(next);
+                    applyView(next);
                     setStep(currentStep);
-                    notify("已切回该阶段");
+                    notify("已退回该阶段，确认态已清除");
                   } catch (e: any) {
                     notify(e.message);
                   }
@@ -183,46 +213,25 @@ export function PipelineDetailView({
         </div>
       </div>
 
-      {/* 5-Step Progress Stepper */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5" role="tablist" aria-label="壁纸制作五步流程">
+      {/* Read-only stage band （只读投影 record.stage，不可点击切换；退回走小动作） */}
+      <div className="flex flex-wrap items-center gap-1.5" aria-label="阶段带">
         {STEPS.map((s, idx) => {
           const isCurrent = s.id === activeStage;
           const isDone = idx < activeIdx;
-          const isSelected = s.id === currentStep;
           return (
-            <button
-              key={s.id}
-              type="button"
-              role="tab"
-              aria-selected={isSelected}
-              onClick={() => setStep(s.id)}
-              className={cn(
-                "flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-all",
-                isCurrent
-                  ? "border-primary bg-primary/5 text-foreground"
-                  : isDone
-                  ? "border-emerald-200 bg-emerald-50/50 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
-                  : "border-border bg-card text-muted-foreground hover:text-foreground",
-                isSelected && "ring-2 ring-ring ring-offset-1"
-              )}
-            >
-              <span
-                className={cn(
-                  "flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-bold",
-                  isCurrent
-                    ? "bg-primary text-primary-foreground"
-                    : isDone
-                    ? "bg-emerald-600 text-white"
-                    : "bg-muted text-muted-foreground"
-                )}
-              >
-                {isDone ? <Check className="h-3 w-3" /> : s.num}
-              </span>
-              <span className="truncate">{s.label}</span>
-            </button>
+            <span key={s.id} className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium", isCurrent ? "border-primary bg-primary/5 text-foreground" : isDone ? "border-emerald-200 bg-emerald-50/60 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200" : "bg-card text-muted-foreground")}>
+              <span className={cn("flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold", isCurrent ? "bg-primary text-primary-foreground" : isDone ? "bg-emerald-600 text-white" : "bg-muted text-muted-foreground")}>{isDone ? <Check className="h-2.5 w-2.5" /> : s.num}</span>
+              {s.label}
+              {isCurrent ? " · 进行中" : null}
+            </span>
           );
         })}
+        <button type="button" className="ml-auto text-xs underline text-muted-foreground hover:text-foreground" onClick={() => navigate(`chat/${encodeURIComponent(wid)}`)}>在对话中查看时间线 →</button>
       </div>
+
+      {view.context_usage ? (
+        <p className="text-xs text-muted-foreground">上下文用量 {view.context_usage.used_chars}/{view.context_usage.limit_chars} 字符{view.context_usage.near_limit ? "（接近上限，建议在对话框压缩）" : ""}</p>
+      ) : null}
 
       {/* Active Stage Workspace */}
       {currentStep === "planning" ? (
@@ -232,20 +241,20 @@ export function PipelineDetailView({
             flushRef.current = fn;
           }}
           onUpdated={(v, nextStep) => {
-            setView(v);
+            applyView(v);
             if (nextStep) setStep(nextStep);
           }}
-          onOpenChat={() => setDrawerOpen(true)}
+          onOpenChat={openChat}
           notify={notify}
         />
       ) : currentStep === "concept" ? (
         <ConceptStage
           view={view}
           onUpdated={(v, nextStep) => {
-            setView(v);
+            applyView(v);
             if (nextStep) setStep(nextStep);
           }}
-          onOpenChat={() => setDrawerOpen(true)}
+          onOpenChat={openChat}
           onZoom={(title, url) => setZoomItem({ title, url })}
           onViewBrief={async () => {
             const res = await studioGet<{ text: string }>(`pipeline/brief?id=${encodeURIComponent(wid)}&kind=concept`);
@@ -257,11 +266,11 @@ export function PipelineDetailView({
         <ImplementationStage
           view={view}
           onUpdated={(v, nextStep) => {
-            setView(v);
+            applyView(v);
             if (nextStep) setStep(nextStep);
           }}
           onOpenSim={() => setSimOpen(true)}
-          onOpenChat={() => setDrawerOpen(true)}
+          onOpenChat={openChat}
           onZoom={(title, url) => setZoomItem({ title, url })}
           onViewBrief={async () => {
             const res = await studioGet<{ text: string }>(`pipeline/brief?id=${encodeURIComponent(wid)}&kind=development`);
@@ -273,38 +282,54 @@ export function PipelineDetailView({
         <TaggingStage
           view={view}
           onUpdated={(v, nextStep) => {
-            setView(v);
+            applyView(v);
             if (nextStep) setStep(nextStep);
           }}
-          onOpenChat={() => setDrawerOpen(true)}
+          onOpenChat={openChat}
           notify={notify}
         />
       ) : (
         <ArchivedStage
           view={view}
           onEditTags={() => setStep("tagging")}
-          onOpenChat={() => setDrawerOpen(true)}
+          onOpenChat={openChat}
         />
       )}
 
-      {/* Floating Trigger & Right-Side Tabbed AI Chat Panel */}
-      <ChatDrawerDock
-        view={view}
-        open={drawerOpen}
-        onOpenChange={setDrawerOpen}
-        wide={drawerWide}
-        onWideChange={setDrawerWide}
-        defaultScope={defaultScope}
-        beforeSend={currentStep === "planning" ? flushRef.current : undefined}
-        onUpdated={(nextView) => {
-          setView(nextView);
-          if (nextView.record.stage !== activeStage || nextView.record.version !== rec.version) {
-            setStep(nextView.record.stage);
-          }
-        }}
-        onZoomImage={(title, url) => setZoomItem({ title, url })}
-        notify={notify}
-      />
+      {/* 作业历史（§4.5）：按状态筛选/搜索，失败可复制错误/重试，完成可查看产物 */}
+      <Card className="p-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <h3 className="text-sm font-semibold">作业历史</h3>
+          <NativeSelect value={jobFilter} onChange={(e) => setJobFilter(e.target.value)} className="h-7 text-xs" aria-label="作业状态筛选">
+            <option value="all">全部状态</option>
+            <option value="queued">排队中</option>
+            <option value="running">运行中</option>
+            <option value="complete">完成</option>
+            <option value="failed">失败</option>
+          </NativeSelect>
+          <Input value={jobQuery} onChange={(e) => setJobQuery(e.target.value)} placeholder="搜索作业…" className="h-7 w-44 text-xs" />
+          <span className="ml-auto text-[11px] text-muted-foreground">共 {(view.job_history || []).length} 条</span>
+        </div>
+        <div className="mt-2 space-y-1">
+          {jobRows.length === 0 ? <p className="py-3 text-center text-xs text-muted-foreground">暂无匹配作业</p> : null}
+          {jobRows.map((r) => (
+            <div key={r.id} className="flex flex-wrap items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs">
+              <Badge variant={r.status === "failed" ? "destructive" : r.status === "running" ? "secondary" : "outline"}>{r.status}</Badge>
+              <span className="font-medium">{r.label}</span>
+              <span className="min-w-0 flex-1 truncate text-muted-foreground">{r.detail || r.error || ""}</span>
+              {r.status === "failed" ? (
+                <>
+                  <Button type="button" size="xs" variant="ghost" onClick={() => { try { navigator.clipboard.writeText(r.error || r.detail || ""); notify("错误已复制"); } catch { notify("复制失败，请手动选中错误文本"); } }}>复制错误</Button>
+                  <Button type="button" size="xs" variant="outline" onClick={() => load().catch((e) => notify(e.message))}>重试</Button>
+                </>
+              ) : null}
+              {r.status === "queued" && r.id.startsWith("queue:") ? (
+                <Button type="button" size="xs" variant="ghost" onClick={async () => { const qid = r.id.slice(6); const next = await studioPost<WpDetail>("pipeline/queue-remove", { id: wid, queue_id: qid }); applyView(next); notify("队列项已移除"); }}>移除</Button>
+              ) : null}
+            </div>
+          ))}
+        </div>
+      </Card>
 
       {/* Interactive Simulator Modal */}
       <DialogModal
@@ -374,7 +399,11 @@ function PlanningStage({
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
 
+  // D-M9: when the user has unsaved edits, a poll/server refresh must not
+  // clobber the form. Skip syncing fields while dirty (the parent view/token
+  // still advances via applyView); clear dirty only on explicit save.
   useEffect(() => {
+    if (dirty) return;
     setAttrs(rec.attributes);
     setTitle(rec.plan.title);
     setSubtitle(rec.plan.subtitle);
@@ -382,7 +411,6 @@ function PlanningStage({
     setMotion(rec.plan.motion);
     setStoryboard(rec.plan.storyboard);
     setLinkages(rec.plan.linkages.length ? rec.plan.linkages : [""]);
-    setDirty(false);
   }, [view.token]);
 
   const buildPayload = () => ({

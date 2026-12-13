@@ -1,6 +1,7 @@
 """Unified v2 data model and structured taxonomy for the WorldWallpaper workbench."""
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -75,6 +76,22 @@ CATEGORY_SUGGESTIONS = [
 ]
 
 MOOD_SUGGESTIONS = ["安静治愈", "温暖陪伴", "幽微沉浸", "轻快灵动", "奇幻恢弘", "清透呼吸"]
+
+REFERENCE_ROLES = ("style", "composition", "base", "subject")
+REFERENCE_ROLE_LABELS = {
+    "style": "风格借鉴",
+    "composition": "构图借鉴",
+    "base": "图生图底图",
+    "subject": "主体一致性参考",
+}
+DELIVERY_MODES = ("queue", "steer", "interrupt")
+CONTEXT_CHAR_LIMIT = 120000
+# Pending-queue cap (M12): normalize truncation and enqueue refusal share it.
+MAX_PENDING_QUEUE = 50
+# Chat-attachment content cap (H4): data-URL images are NOT stored inline;
+# only references (name/kind/url) persist. Text attachments are capped here
+# and over-limit content raises (never silent truncation of a data URL).
+MAX_ATTACHMENT_CONTENT_CHARS = 12000
 
 ID_RX = re.compile(r"[a-z0-9][a-z0-9_-]{0,95}\Z")
 ASSET_RX = re.compile(r"wallpapers/assets/([a-z0-9][a-z0-9_-]{0,95})/([0-9a-f]{64})\.(webp|png|jpg|mp4)\Z")
@@ -159,8 +176,22 @@ def clean_tag_list(items, limit_count: int = 16, limit_len: int = 32) -> list[st
 
 
 def compute_plan_digest(attributes: dict, plan: dict) -> str:
+    # open_questions is a decision aid, not production content: excluding it keeps
+    # digests of pre-open_questions archives (which lack the key) unchanged.
+    # H7: references[].role likewise excluded — normalize_references always
+    # backfills role="style", so counting it would drift every pre-role
+    # archive's digest and invalidate already-generated concepts. Role is
+    # catalog/routing metadata, not production content.
+    plan_payload = {k: v for k, v in (plan or {}).items() if k != "open_questions"}
+    refs = plan_payload.get("references")
+    if isinstance(refs, list):
+        plan_payload = dict(plan_payload)
+        plan_payload["references"] = [
+            {k: v for k, v in r.items() if k != "role"} if isinstance(r, dict) else r
+            for r in refs
+        ]
     payload = json.dumps(
-        {"attributes": attributes, "plan": plan},
+        {"attributes": attributes, "plan": plan_payload},
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -222,12 +253,49 @@ def normalize_references(wid: str, raw_refs) -> list[dict]:
         title = clean_str(r.get("title", ""), 240)
         borrow = clean_str(r.get("borrow", ""), 2000)
         kind = "visual" if r.get("kind") == "visual" else "inspiration"
+        role = r.get("role") if r.get("role") in REFERENCE_ROLES else "style"
         if not any((url, image, title, borrow)):
             continue
-        entry = {"kind": kind, "url": url, "title": title, "borrow": borrow, "image": image}
+        entry = {"kind": kind, "url": url, "title": title, "borrow": borrow, "image": image, "role": role}
         if r.get("credit"):
             entry["credit"] = clean_str(r["credit"], 400)
         out.append(entry)
+    return out
+
+
+def normalize_open_questions(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for q in raw[:8]:
+        if not isinstance(q, dict):
+            continue
+        qid = clean_str(q.get("id", ""), 64)
+        question = clean_str(q.get("question", ""), 240)
+        if not qid or not question:
+            continue
+        options: list[dict] = []
+        for opt in (q.get("options") or [])[:6]:
+            if not isinstance(opt, dict):
+                continue
+            value = clean_str(opt.get("value", ""), 240)
+            label = clean_str(opt.get("label", ""), 160)
+            if not value or not label:
+                continue
+            entry = {"value": value, "label": label, "recommended": bool(opt.get("recommended", False))}
+            note = clean_str(opt.get("note", ""), 400)
+            if note:
+                entry["note"] = note
+            options.append(entry)
+        if not options:
+            continue
+        out.append({
+            "id": qid,
+            "question": question,
+            "field": clean_str(q.get("field", ""), 64),
+            "multi": bool(q.get("multi", False)),
+            "options": options,
+        })
     return out
 
 
@@ -248,6 +316,7 @@ def normalize_plan(wid: str, raw: dict | None) -> dict:
         "storyboard": storyboard,
         "linkages": linkages,
         "references": references,
+        "open_questions": normalize_open_questions(raw.get("open_questions")),
     }
 
 
@@ -414,6 +483,14 @@ def normalize_record(raw: dict) -> dict:
     catalog = normalize_catalog(raw.get("catalog"), attributes, plan, delivery)
     threads = normalize_threads(wid, raw.get("threads"))
 
+    # M12: queue cap is 50 everywhere (normalize + enqueue). Raising the old
+    # silent [:10] cap avoids dropping user opinions on read; enqueue refuses
+    # beyond MAX_PENDING_QUEUE instead of truncating.
+    pending_queue = []
+    for item in (raw.get("pending_queue") or [])[:MAX_PENDING_QUEUE] if isinstance(raw.get("pending_queue"), list) else []:
+        if isinstance(item, dict) and item.get("id") and item.get("message"):
+            pending_queue.append(normalize_pending_message(item))
+
     history = []
     for h in (raw.get("history") or [])[-60:]:
         if isinstance(h, dict):
@@ -440,9 +517,105 @@ def normalize_record(raw: dict) -> dict:
         "delivery": delivery,
         "catalog": catalog,
         "threads": threads,
+        "pending_queue": pending_queue,
+        "interaction_drafts": normalize_interaction_drafts(raw.get("interaction_drafts")),
+        # L2: structured preference proposals awaiting the gate card.
+        "pending_preferences_proposals": normalize_preferences_proposals(raw.get("pending_preferences_proposals")),
         "history": history,
         "updated": clean_str(raw.get("updated") or now_iso(), 64),
     }
+
+
+def normalize_pending_message(raw: dict) -> dict:
+    return {
+        "id": clean_str(raw.get("id", ""), 80),
+        "message": clean_str(raw.get("message", ""), 6000),
+        "work_id": clean_str(raw.get("work_id", ""), 96),
+        "skill_refs": [clean_str(x, 300) for x in (raw.get("skill_refs") or []) if isinstance(x, str) and x.strip()][:8],
+        "attachments": normalize_attachments(raw.get("attachments")),
+        "at": clean_str(raw.get("at") or now_iso(), 64),
+    }
+
+
+def normalize_attachments(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for a in raw[:6]:
+        if not isinstance(a, dict):
+            continue
+        name = clean_str(a.get("name", ""), 200)
+        kind = a.get("kind") if a.get("kind") in ("image", "text") else "image"
+        src = clean_str(a.get("url", ""), 4096)
+        if not name or not (src or a.get("content")):
+            continue
+        entry = {"name": name, "kind": kind, "url": src}
+        content = a.get("content")
+        if content:
+            if kind == "image" and isinstance(content, str) and content.startswith("data:"):
+                # H4: never persist an inline image data URL in the message
+                # record (it is unbounded vs the old 12000-char clean_str and
+                # broke every image attachment). Downstream prompt building
+                # receives only name/kind (see agent sidecar / gateway).
+                if len(content) > MAX_ATTACHMENT_CONTENT_CHARS:
+                    raise ValueError(
+                        f"附件「{name}」为内联图片数据，聊天附件不接收二进制内容"
+                        "（请改用作品参考图/概念图上传，限 15 MB），或粘贴链接。"
+                    )
+                entry["content"] = content
+            else:
+                entry["content"] = clean_str(content, MAX_ATTACHMENT_CONTENT_CHARS)
+        out.append(entry)
+    return out
+
+
+def normalize_interaction_drafts(raw) -> dict:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict] = {}
+    for key, val in list(raw.items())[:30]:
+        if not isinstance(val, dict):
+            continue
+        draft = {
+            "selected": clean_str(val.get("selected", ""), 300),
+            "note": clean_str(val.get("note", ""), 2000),
+            "updated_at": clean_str(val.get("updated_at") or now_iso(), 64),
+        }
+        out[clean_str(key, 300)] = draft
+    return out
+
+
+def normalize_preferences_proposals(raw) -> list[dict]:
+    """L2: structured pending preference proposals. Each entry keeps the
+    validated (but not yet applied) patches plus proposal-time diff and
+    base_version; status moves pending -> applied/rejected only via the
+    proposal-approval gate card. Confirmed values stay untouched until
+    approval replays the stored patches."""
+    if not isinstance(raw, list):
+        return []
+    out: list[dict] = []
+    for item in raw[-20:]:
+        if not isinstance(item, dict):
+            continue
+        pid = clean_str(item.get("proposal_id", ""), 80)
+        if not pid:
+            continue
+        status = item.get("status") if item.get("status") in ("pending", "applied", "rejected") else "pending"
+        diff = []
+        for d in (item.get("diff") or [])[:24] if isinstance(item.get("diff"), list) else []:
+            if isinstance(d, dict) and (d.get("label") or d.get("detail")):
+                diff.append({"label": clean_str(d.get("label", ""), 120), "detail": clean_str(d.get("detail", ""), 300)})
+            elif isinstance(d, str) and d.strip():
+                diff.append({"label": clean_str(d, 300), "detail": ""})
+        out.append({
+            "proposal_id": pid,
+            "patches": copy.deepcopy(item.get("patches")) if isinstance(item.get("patches"), dict) else {},
+            "diff": diff,
+            "base_version": int(item.get("base_version", 1)) if str(item.get("base_version", "")).lstrip("-").isdigit() else 1,
+            "status": status,
+            "created_at": clean_str(item.get("created_at") or now_iso(), 64),
+        })
+    return out
 
 
 def normalize_threads(wid: str, raw_threads) -> list[dict]:
@@ -492,7 +665,7 @@ def normalize_threads(wid: str, raw_threads) -> list[dict]:
                         imgs.append(cleaned_im)
                 except ValueError:
                     pass
-            messages.append({
+            msg = {
                 "id": mid,
                 "role": role,
                 "status": m_status,
@@ -501,7 +674,17 @@ def normalize_threads(wid: str, raw_threads) -> list[dict]:
                 "changes": changes,
                 "images": imgs,
                 "at": clean_str(m.get("at") or now_iso(), 64),
-            })
+                "work_id": clean_str(m.get("work_id", ""), 96),
+                "work_refs": [clean_str(x, 96) for x in (m.get("work_refs") or []) if isinstance(x, str) and x.strip()][:8],
+                "skill_refs": [clean_str(x, 300) for x in (m.get("skill_refs") or []) if isinstance(x, str) and x.strip()][:8],
+                "attachments": normalize_attachments(m.get("attachments")),
+            }
+            # Choice card on work-thread messages: preserve the gateway-
+            # sanitized payload (agent_gateway._sanitize_question_request)
+            # so both timeline sources render the same card.
+            if isinstance(m.get("question_request"), dict):
+                msg["question_request"] = m["question_request"]
+            messages.append(msg)
         created = clean_str(raw.get("created_at") or now_iso(), 64)
         out.append({
             "id": tid,
@@ -511,6 +694,8 @@ def normalize_threads(wid: str, raw_threads) -> list[dict]:
             "codex_thread_id": clean_str(raw.get("codex_thread_id", ""), 120),
             "created_at": created,
             "updated_at": clean_str(raw.get("updated_at") or created, 64),
+            "pinned": bool(raw.get("pinned", False)),
+            "archived": bool(raw.get("archived", False)),
             "messages": messages,
         })
     return out

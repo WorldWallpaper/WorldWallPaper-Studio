@@ -58,7 +58,7 @@ export function CatalogView({
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => navigate("pipeline")}>
-          <ArrowLeft className="h-4 w-4" /> 返回创作流水线
+          <ArrowLeft className="h-4 w-4" /> 返回在研壁纸库
         </Button>
       </div>
 
@@ -91,7 +91,7 @@ export function CatalogView({
             <Card key={item.id} className="flex flex-col overflow-hidden">
               <button
                 type="button"
-                onClick={() => navigate(`pipeline/${encodeURIComponent(item.id)}`)}
+                onClick={() => navigate(`chat/${encodeURIComponent(item.id)}?stage=archived`)}
                 className="relative h-44 w-full bg-muted overflow-hidden text-left"
               >
                 {item.cover_url ? (
@@ -107,7 +107,7 @@ export function CatalogView({
               </button>
               <CardHeader className="pb-2.5">
                 <CardTitle className="line-clamp-1">
-                  <a href={`#pipeline/${encodeURIComponent(item.id)}`} className="hover:underline">
+                  <a href={`#chat/${encodeURIComponent(item.id)}?stage=archived`} className="hover:underline">
                     {item.title}
                   </a>
                 </CardTitle>
@@ -135,7 +135,7 @@ export function CatalogView({
                 ) : (
                   <span className="text-xs text-muted-foreground">原生渲染包</span>
                 )}
-                <Button size="sm" variant="ghost" onClick={() => navigate(`pipeline/${encodeURIComponent(item.id)}`)}>
+                <Button size="sm" variant="ghost" onClick={() => navigate(`chat/${encodeURIComponent(item.id)}?stage=archived`)}>
                   标签与素材 →
                 </Button>
               </CardFooter>

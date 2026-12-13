@@ -18,7 +18,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 WEB = Path(__file__).resolve().parent
-MODULES = {'skills', 'trends', 'pipeline', 'evolution'}
+MODULES = {'skills', 'trends', 'pipeline', 'evolution', 'agent_tools', 'agent_gateway'}
 STATIC = {'index.html', 'studio.css', 'studio.mjs', 'skills.mjs', 'trends.mjs', 'pipeline.mjs', 'trends.css', 'pipeline.css'}
 IMAGE_TYPES = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.png': 'image/png', '.gif': 'image/gif'}
 MAX_REQUEST = 24 * 1024 * 1024
@@ -82,7 +82,11 @@ def cancel_procs(prefix: str) -> int:
 
 
 def _load_module(module_name: str):
-    deps = ('schema', 'chat_threads', 'delivery_checks', 'evolution', module_name)
+    # D-M2: pipeline must be in the reload closure — previously only this
+    # module's own {schema,chat_threads,delivery_checks,evolution} were
+    # watched, so agent/pipeline long-runs kept stale pipeline code while
+    # schema hot-reloaded (version split). 'pipeline' is always revalidated.
+    deps = ('schema', 'chat_threads', 'delivery_checks', 'evolution', 'pipeline', 'projects', module_name)
     for dep in dict.fromkeys(deps):
         py_file = WEB / f'{dep}.py'
         if not py_file.is_file():
@@ -107,6 +111,9 @@ class Context:
     demo: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock)
     request_token: str = field(default_factory=secrets.token_urlsafe, repr=False)
+    # Actual listening port (set by create_server); agent gateway uses it to
+    # point the Pi sidecar's tool callbacks at this studio instance.
+    port: int = 0
 
 
 def revision(data: bytes) -> str:
@@ -182,6 +189,13 @@ def handle(handler, ctx, method):
             raise PermissionError('仅允许本机工作台访问。')
         if path.startswith('/studio-api/'):
             module, _, route = path[len('/studio-api/'):].partition('/')
+            # Sidecar callbacks use /agent-tools/... while the module is
+            # agent_tools; normalize the alias so the contract path works.
+            # The frontend health probe likewise uses agent-gateway.
+            if module == 'agent-tools':
+                module = 'agent_tools'
+            elif module == 'agent-gateway':
+                module = 'agent_gateway'
             if module == 'session' and method == 'GET':
                 result = {'demo': ctx.demo, 'request_token': ctx.request_token}
             else:

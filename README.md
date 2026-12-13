@@ -4,7 +4,7 @@
 
 ## 启动
 
-将本仓库和 [WorldWallPaper-Hub](https://github.com/Ratel-pwn/WorldWallPaper-Hub) 检出到同一父目录。在本仓库根目录运行以下命令，之后可双击 `tools/preview.cmd`。
+将本仓库和 [WorldWallPaper-Hub](https://github.com/Ratel-pwn/WorldWallPaper-Hub) 检出到同一父目录。已提交的前端构建产物在 `tools/workbench/dist/`，正常启动无需重新编译；改完 React 源码后先执行编译再启动（见下）。
 
 ```powershell
 python -m pip install cryptography Pillow
@@ -12,7 +12,9 @@ npm ci --prefix tools
 python tools/wwp_preview.py
 ```
 
-工作台默认打开 http://127.0.0.1:8765/ 。已提交可运行的前端，修改 React 源码后执行 `npm run build --prefix tools`。
+工作台默认打开 http://127.0.0.1:8765/ 。Windows 也可以双击 `tools/preview.cmd` 启动（使用已交付的前端产物）。
+
+修改 React 源码后执行 `npm run build --prefix tools` 重新编译（产物写入 `tools/workbench/dist/`），再启动服务即可看到新前端。
 
 | 仓库 | 数据与操作 |
 | --- | --- |

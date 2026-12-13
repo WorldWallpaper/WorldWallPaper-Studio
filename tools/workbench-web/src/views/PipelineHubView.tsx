@@ -1,6 +1,6 @@
-import React, { useEffect, useState } from "react";
-import { ArrowUpRight, Loader2, PackageCheck, Plus, Search, Sparkles } from "lucide-react";
-import { studioGet, studioPost, type StageKey, type WpSummary } from "@/lib/client";
+import React, { useEffect, useRef, useState } from "react";
+import { ArrowUpRight, PackageCheck, Search } from "lucide-react";
+import { studioGet, type StageKey, type WpSummary } from "@/lib/client";
 import {
   Badge,
   Button,
@@ -50,13 +50,17 @@ export function PipelineHubView({
   const [items, setItems] = useState<WpSummary[]>([]);
   const [stacks, setStacks] = useState<Record<string, string>>({});
   const [tab, setTab] = useState<string>("decision");
+  // D-M11: only auto-switch to "all" before the user manually picks a tab;
+  // request sequence guard prevents slow stale list responses overwriting.
+  const tabTouchedRef = useRef(false);
+  const loadSeqRef = useRef(0);
   const [search, setSearch] = useState<string>("");
-  const [idea, setIdea] = useState<string>("");
-  const [creating, setCreating] = useState<boolean>(false);
 
   useEffect(() => {
+    const seq = ++loadSeqRef.current;
     studioGet<{ items: WpSummary[]; taxonomy: any }>("pipeline/list")
       .then((res) => {
+        if (seq !== loadSeqRef.current) return;
         setItems(res.items);
         const map: Record<string, string> = {};
         for (const s of res.taxonomy?.render_stacks || []) {
@@ -64,7 +68,7 @@ export function PipelineHubView({
         }
         setStacks(map);
         const active = res.items.filter((x) => x.stage !== "archived");
-        if (active.filter((x) => x.action_needed).length === 0 && active.length > 0) {
+        if (!tabTouchedRef.current && active.filter((x) => x.action_needed).length === 0 && active.length > 0) {
           setTab("all");
         }
       })
@@ -94,9 +98,9 @@ export function PipelineHubView({
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight">创作流水线</h1>
+          <h1 className="text-2xl font-semibold tracking-tight">在研壁纸库</h1>
           <p className="text-sm text-muted-foreground mt-1">
-            你只负责选题拍板、确认规划与概念图、最后核对标签；其余起草、编码打包与多端实测由系统自动流转。
+            发现与恢复入口：点击作品进入对话恢复创作现场；要做新壁纸，请在对话里直接说想法。
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -109,43 +113,8 @@ export function PipelineHubView({
         </div>
       </div>
 
-      <Card>
-        <CardContent className="p-4">
-          <form
-            className="flex flex-wrap items-center gap-2.5"
-            onSubmit={async (e) => {
-              e.preventDefault();
-              if (!idea.trim() || creating) return;
-              setCreating(true);
-              try {
-                const created = await studioPost("pipeline/create", { idea: idea.trim() });
-                setIdea("");
-                notify("已立项并生成结构化规划");
-                navigate(`pipeline/${encodeURIComponent(created.id)}`);
-              } catch (err: any) {
-                notify(err.message);
-              } finally {
-                setCreating(false);
-              }
-            }}
-          >
-            <Sparkles className="h-4 w-4 text-muted-foreground shrink-0" />
-            <Input
-              value={idea}
-              onChange={(e) => setIdea(e.target.value)}
-              placeholder="直接输入你的壁纸想法（可顺手贴 B 站 / 小红书 / 网页参考链接），回车自动立项并规划…"
-              className="flex-1 min-w-[260px]"
-            />
-            <Button type="submit" disabled={!idea.trim() || creating}>
-              {creating ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
-              立项并自动规划 →
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
-
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <Tabs value={tab} onValueChange={setTab}>
+        <Tabs value={tab} onValueChange={(v) => { tabTouchedRef.current = true; setTab(v); }}>
           <TabsList>
             <TabsTrigger value="decision">等我拍板 ({counts.decision})</TabsTrigger>
             <TabsTrigger value="running">自动执行与实测 ({counts.running})</TabsTrigger>
@@ -165,7 +134,7 @@ export function PipelineHubView({
 
       {filtered.length === 0 ? (
         <Card className="p-10 text-center text-sm text-muted-foreground">
-          当前分组暂无待处理壁纸。可在上方输入一句话想法立项，或前往{" "}
+          当前分组暂无待处理壁纸。去对话里说一句想法即可开始，或前往{" "}
           <button type="button" className="underline font-medium text-foreground" onClick={() => navigate("trends")}>
             灵感与热点
           </button>{" "}
@@ -176,7 +145,7 @@ export function PipelineHubView({
           {filtered.map((item) => (
             <Card
               key={item.id}
-              onClick={() => navigate(`pipeline/${encodeURIComponent(item.id)}`)}
+              onClick={() => navigate(`chat/${encodeURIComponent(item.id)}?stage=${item.stage}`)}
               className="group flex cursor-pointer flex-col overflow-hidden transition-all hover:border-foreground/30 hover:shadow-md"
             >
               <div className="relative h-44 w-full bg-muted overflow-hidden">

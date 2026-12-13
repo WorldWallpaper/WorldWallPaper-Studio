@@ -339,6 +339,7 @@ def run(ctx: Context, wid: str, job_key: str, thread_id: str = "", msg_id: str =
             reply,
             changes=turn_changes,
         )
+        pipeline.drain_pending_queue(ctx, wid)  # D-H1: build finished -> drain
     except Exception as exc:
         msg = exc.stderr.decode("utf-8", "replace") if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc)
         clean_err = msg.strip()[:450] or "实施任务中断"
@@ -347,6 +348,7 @@ def run(ctx: Context, wid: str, job_key: str, thread_id: str = "", msg_id: str =
         except Exception:
             pass
         chat_threads.finish_turn(ctx, wid, thread_id, msg_id, f"编码实施遇到错误：{clean_err}", failed=True)
+        pipeline.drain_pending_queue(ctx, wid)
 
 
 if __name__ == "__main__":

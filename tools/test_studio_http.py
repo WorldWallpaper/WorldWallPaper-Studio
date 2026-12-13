@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from wwp_preview import create_server
+from workbench import pipeline as _pipeline_mod
 
 
 class StudioHttpTest(unittest.TestCase):
@@ -92,12 +93,9 @@ class StudioHttpTest(unittest.TestCase):
             self.assertTrue(json.load(res)['demo'])
 
     def test_visual_reference_saved_from_forwarded_workbench(self):
-        fixture = {'id':'music_box', 'idea':'手摇八音盒发光粒子桌面'}
-        create = Request(self.url+'/studio-api/pipeline/create', data=json.dumps(fixture).encode(),
-                         headers={'Content-Type':'application/json', 'Origin':self.url, 'X-Studio-Request':'1'})
+        # Fixture via internal API (no user-facing pipeline/create route).
+        before = _pipeline_mod.create_from_idea(self.server.studio, "手摇八音盒发光粒子桌面", "music_box")
         detail_url = self.url+'/studio-api/pipeline/detail?id=music_box'
-        with urlopen(create) as res:
-            before = json.load(res)
         with urlopen(self.url+'/studio-api/session') as res:
             self.assertIsNone(res.headers.get('Access-Control-Allow-Origin'))
             proof = json.load(res)['request_token']
@@ -119,6 +117,65 @@ class StudioHttpTest(unittest.TestCase):
         with urlopen(detail_url) as res:
             refs = json.load(res)['record']['plan']['references']
         self.assertIn(address, [ref['url'] for ref in refs])
+
+    # --- B-B12: agent-tools auth channels (minimal three) ---
+    # Timeout contracts are intentionally NOT asserted here (design §B-B12):
+    # gateway 180s urlopen (agent_gateway.py) vs sidecar 170s turn timeout
+    # (session.ts) — that pairing is timing-sensitive; only the auth/header
+    # contract is pinned.
+
+    def _agent_tools_post(self, body, headers=None, token_via_body=True):
+        data = {'conversation_id': 'conv_b12', 'params': {}}
+        if token_via_body:
+            data['_studio_token'] = body
+        req = Request(self.url + '/studio-api/agent-tools/list_wallpapers',
+                      data=json.dumps(data).encode(),
+                      headers={'Content-Type': 'application/json', **(headers or {})})
+        with urlopen(req) as res:
+            return json.load(res)
+
+    def test_agent_tools_requires_valid_token_or_trusted_headers(self):
+        with urlopen(self.url + '/studio-api/session') as res:
+            token = json.load(res)['request_token']
+        # No token, no trusted headers -> 403 (server.py dual-channel gate).
+        with self.assertRaises(HTTPError) as denied:
+            self._agent_tools_post(None, token_via_body=False)
+        self.assertEqual(denied.exception.code, 403)
+        # Wrong token -> 403.
+        with self.assertRaises(HTTPError) as denied:
+            self._agent_tools_post('wrong-token')
+        self.assertEqual(denied.exception.code, 403)
+        # Correct _studio_token (sidecar callback path) -> allowed.
+        ok = self._agent_tools_post(token)
+        self.assertTrue(ok['ok'])
+        # Trusted browser headers (X-Studio-Request + same-origin) -> allowed.
+        ok2 = self._agent_tools_post(None, headers={
+            'X-Studio-Request': '1', 'Origin': self.url, 'Sec-Fetch-Site': 'same-origin',
+        }, token_via_body=False)
+        self.assertTrue(ok2['ok'])
+
+    def test_agent_tools_token_stripped_before_service(self):
+        # _studio_token is pop()ed in server.handle before service.post, so
+        # it must never reach tool params validation (list_wallpapers has no
+        # wid/patch params and would not care — success proves no leak path
+        # turned the token into a params key error).
+        with urlopen(self.url + '/studio-api/session') as res:
+            token = json.load(res)['request_token']
+        res = self._agent_tools_post(token)
+        self.assertTrue(res['ok'], res)
+        self.assertIn('data', res)
+
+    def test_sidecar_token_header_required_when_configured(self):
+        # Contract pin: the gateway always sends X-WWP-Sidecar-Token when a
+        # token exists (agent_gateway.py headers), and the TS side checks
+        # sidecarRequestAllowed() against the same header name. Assert the
+        # literal header name on both sides so a rename breaks loudly here.
+        from pathlib import Path as _P
+        repo = _P(__file__).resolve().parent
+        gateway_src = (repo / 'workbench' / 'agent_gateway.py').read_text(encoding='utf-8')
+        self.assertIn('X-WWP-Sidecar-Token', gateway_src)
+        index_src = (repo / 'agent-sidecar' / 'src' / 'index.ts').read_text(encoding='utf-8')
+        self.assertIn('x-wwp-sidecar-token', index_src)
 
     def test_two_workbenches_cannot_listen_on_the_same_port(self):
         with self.assertRaises(OSError):

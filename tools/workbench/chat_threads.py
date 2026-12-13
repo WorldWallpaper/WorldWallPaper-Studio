@@ -23,7 +23,7 @@ def derive_thread_title(prompt: str, scope: str) -> str:
     return SCOPE_DEFAULTS.get(scope, "AI 协作对话")
 
 
-def create_thread(rec: dict, scope: str, title: str = "") -> dict:
+def create_thread(rec: dict, scope: str, title: str = "", *, pinned: bool = False, archived: bool = False) -> dict:
     scope = scope if scope in SCOPE_DEFAULTS else "planning"
     now = schema.now_iso()
     th = {
@@ -34,6 +34,8 @@ def create_thread(rec: dict, scope: str, title: str = "") -> dict:
         "codex_thread_id": "",
         "created_at": now,
         "updated_at": now,
+        "pinned": bool(pinned),
+        "archived": bool(archived),
         "messages": [],
     }
     rec.setdefault("threads", []).append(th)
@@ -47,6 +49,10 @@ def start_turn(
     thread_id: str = "",
     default_title: str = "",
     initial_step: str = "已接收修改诉求，正在读取当前版本上下文…",
+    work_id: str = "",
+    skill_refs: list[str] | None = None,
+    work_refs: list[str] | None = None,
+    attachments: list[dict] | None = None,
 ) -> tuple[str, str]:
     scope = scope if scope in SCOPE_DEFAULTS else "planning"
     threads = rec.setdefault("threads", [])
@@ -73,6 +79,10 @@ def start_turn(
             "changes": [],
             "images": [],
             "at": now,
+            "work_id": schema.clean_str(work_id or rec.get("id", ""), 96),
+            "work_refs": [schema.clean_str(x, 96) for x in (work_refs or []) if str(x).strip()][:8],
+            "skill_refs": [schema.clean_str(x, 300) for x in (skill_refs or []) if str(x).strip()][:8],
+            "attachments": schema.normalize_attachments(attachments or []),
         })
 
     asst_id = "msg_" + uuid4().hex[:8]
@@ -85,6 +95,10 @@ def start_turn(
         "changes": [],
         "images": [],
         "at": now,
+        "work_id": schema.clean_str(work_id or rec.get("id", ""), 96),
+        "work_refs": [],
+        "skill_refs": [],
+        "attachments": [],
     })
     th["status"] = "running"
     th["updated_at"] = now

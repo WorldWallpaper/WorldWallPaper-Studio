@@ -1,0 +1,800 @@
+/**
+ * Pi session management: conversation_id -> AgentSession, serialized prompts,
+ * event projection, and model resolution.
+ *
+ * Verified against @earendil-works/pi-coding-agent@1.10.0 type declarations
+ * (node_modules/.../dist/core/*.d.ts):
+ * - `createAgentSession({ cwd, agentDir, model, modelRuntime, tools,
+ *    excludeTools, customTools, sessionManager, resourceLoader,
+ *    settingsManager })` -> `{ session }`.
+ * - `SessionManager.inMemory(cwd?)` exists in 1.10.0; we pass only cwd.
+ * - `DefaultResourceLoader({ cwd, agentDir, noExtensions, noSkills,
+ *    noPromptTemplates, noThemes, noContextFiles, systemPromptOverride })`
+ *   + `reload()`; `SettingsManager.inMemory({...})`.
+ * - `session.prompt(text, { streamingBehavior })`, `session.subscribe(fn)`,
+ *   `session.abort()`, `session.dispose()`, `session.agent` (Agent with
+ *   `state.tools`, `streamFunction`), `session.messages`, `session.isStreaming`.
+ * - Tools allowlist: `tools: string[]` (empty = none, like `noTools:"all"`);
+ *   `excludeTools` applies after the allowlist (MCP included).
+ * - Events: `message_update` (assistantMessageEvent `text_delta`),
+ *   `message_end`, `tool_execution_start/update/end`, `agent_end`,
+ *   `agent_settled`, `compaction_*`, `queue_update`, ...
+ *
+ * Model selection:
+ * - `WWP_AGENT_MODEL=provider/model-id` (e.g. `anthropic/claude-sonnet-4-5`)
+ *   resolved through a shared `ModelRuntime` created with `ModelRuntime.create()`.
+ * - `WWP_AGENT_FAKE_MODEL=1` (local smoke/tests only): registers a faux
+ *   provider via `registerFauxProvider` from pi-ai/compat and resolves its
+ *   first model. The fake model never calls a real provider.
+ * - Otherwise the local Codex Responses config is preferred, with Pi default
+ *   resolution as fallback; when none is available `createAgentSession`
+ *   rejects or the session has no usable model, which we surface as a
+ *   structured MODEL_UNAVAILABLE error instead of crashing.
+ *
+ * Sessions are in-process only: a sidecar restart drops them. The Python
+ * conversation store is the recovery authority — on restart the
+ * Gateway replays history or the model re-reads state via tools.
+ */
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { AgentSession, AgentSessionEvent } from '@earendil-works/pi-coding-agent';
+import {
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from '@earendil-works/pi-coding-agent';
+import { createProvider, fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxProviderHandle } from '@earendil-works/pi-ai';
+import { openAIResponsesApi } from '@earendil-works/pi-ai/api/openai-responses.lazy';
+
+// The local provider shares Codex's file credential. A stale shell key must
+// not override a valid login, including during Pi's per-request resolution.
+function codexHome(): string {
+  return process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+}
+function localCodexCredential(): { apiKey: string; source: string } | undefined {
+  const authPath = join(codexHome(), 'auth.json');
+  try {
+    const auth = JSON.parse(readFileSync(authPath, 'utf8')) as { OPENAI_API_KEY?: string };
+    const key = typeof auth.OPENAI_API_KEY === 'string' ? auth.OPENAI_API_KEY.trim() : '';
+    if (key) return { apiKey: key, source: authPath };
+  } catch {
+    // API-key-only environments may have no Codex login file.
+  }
+  const key = process.env.OPENAI_API_KEY?.trim();
+  return key ? { apiKey: key, source: 'OPENAI_API_KEY' } : undefined;
+}
+function localCodexAuth() {
+  return {
+    name: 'Local Codex API key',
+    resolve: async ({ signal }: { signal: AbortSignal }) => {
+      signal.throwIfAborted();
+      const credential = localCodexCredential();
+      return credential ? { auth: { apiKey: credential.apiKey }, source: credential.source } : undefined;
+    },
+  };
+}
+import { BASE_SYSTEM_PROMPT, buildTurnContext, type TurnContextHints } from './prompt.js';
+import {
+  BUILTIN_TOOL_NAMES,
+  DOMAIN_TOOL_NAMES,
+  LoadedSkillRegistry,
+  buildTools,
+  type QuestionRequest,
+  type ToolBridgeConfig,
+  type ToolCallRecord,
+} from './tools.js';
+
+export interface SidecarConfig {
+  studioBaseUrl: string;
+  studioToken?: string;
+  /** e.g. "anthropic/claude-sonnet-4-5" (env WWP_AGENT_MODEL). */
+  modelRef?: string;
+  /** Local-dev fake provider (env WWP_AGENT_FAKE_MODEL=1). Never use in production. */
+  fakeModel?: boolean;
+  /** Max queued prompts per conversation before rejecting with QUEUE_FULL. */
+  maxQueue?: number;
+  /** Idle eviction threshold ms (D-M8); 0 disables. Default 30 min. */
+  idleEvictMs?: number;
+  /** Per-turn timeout ms (D-H5); default 170s < gateway 180s so the sidecar aborts first. */
+  turnTimeoutMs?: number;
+  /** Working directory handed to Pi sessions (project-local discovery). */
+  cwd?: string;
+}
+
+/** Read the local Responses endpoint; credentials are resolved at request time. */
+interface LocalCodexConfig {
+  baseUrl: string;
+  model: string;
+  providerId: string;
+}
+
+function readLocalCodexConfig(): LocalCodexConfig | undefined {
+  // Explicit overrides first (tests / non-default machines).
+  const envBase = process.env.WWP_CODEX_BASE_URL?.trim();
+  const envModel = process.env.WWP_CODEX_MODEL?.trim();
+  if (envBase && envModel) return { baseUrl: envBase, model: envModel, providerId: 'wwp-codex' };
+  try {
+    const raw = readFileSync(join(codexHome(), 'config.toml'), 'utf8');
+    const model = /^model\s*=\s*"([^"]+)"/m.exec(raw)?.[1];
+    const providerId = /^model_provider\s*=\s*"([^"]+)"/m.exec(raw)?.[1];
+    if (!model || !providerId) return undefined;
+    // [model_providers.<id>] section -> base_url
+    const sectionRe = new RegExp(`\\[model_providers\\.${providerId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\]([\\s\\S]*?)(?:\\n\\[|\n*$)`);
+    const section = sectionRe.exec(raw)?.[1] ?? '';
+    const baseUrl = /base_url\s*=\s*"([^"]+)"/.exec(section)?.[1];
+    if (!baseUrl) return undefined;
+    return { baseUrl, model, providerId: 'wwp-codex' };
+  } catch {
+    return undefined;
+  }
+}
+
+export type NormalizedEvent =
+  | { type: 'message.delta'; conversation_id: string; delta: string }
+  | { type: 'message.completed'; conversation_id: string; text: string }
+  | { type: 'tool.started'; conversation_id: string; name: string; args: unknown }
+  | { type: 'tool.completed'; conversation_id: string; name: string; ok: boolean; error_code?: string }
+  | { type: 'approval.requested'; conversation_id: string; tool: string; error: { code: string; message: string; hint?: string } }
+  // Choice card (§1.4): reserved for streaming subscribers; the gateway's
+  // current path collects the terminal `done` result instead.
+  | { type: 'question.requested'; conversation_id: string; question_request: QuestionRequest }
+  | { type: 'turn.failed'; conversation_id: string; error_code: string; message: string }
+  | { type: 'turn.cancelled'; conversation_id: string };
+
+export interface PromptResult {
+  reply: string;
+  tool_calls: ToolCallRecord[];
+  pending_interaction?: { kind: 'approval'; tool: string; error: { code: string; message: string; hint?: string } } | Record<string, unknown>;
+  /**
+   * Choice card (§1.3): parallel top-level field to pending_interaction —
+   * a turn may carry both (gate card below, question card in the timeline).
+   * The sidecar fills question_id/conversation_id/question/options/toggles;
+   * turn_id is backfilled by the gateway when it persists the assistant turn.
+   */
+  question_request?: QuestionRequest;
+  error?: { code: string; message: string; hint?: string };
+}
+
+export class SidecarError extends Error {
+  readonly code: string;
+  readonly hint?: string;
+  constructor(code: string, message: string, hint?: string) {
+    super(message);
+    this.code = code;
+    this.hint = hint;
+  }
+}
+
+interface ConversationEntry {
+  session: AgentSession;
+  unsubscribe: () => void;
+  queue: Promise<void>;
+  queued: number;
+  /** Accumulates the current turn's streamed text + tool calls. */
+  turn: { text: string; toolCalls: ToolCallRecord[]; pending?: PromptResult['pending_interaction']; needsApproval?: PromptResult['pending_interaction']; question?: PromptResult['question_request'] };
+  /** Set when the current/next prompt must fail fast (model unavailable, cancelled). */
+  fatal?: { code: string; message: string; hint?: string };
+  /** M13: replaceable per-turn event sink (rebound on every prompt()). */
+  onEvent?: (e: NormalizedEvent) => void;
+  /** M17: in-flight creation promise (filled before first await). */
+  creating?: Promise<ConversationEntry>;
+}
+
+const DEFAULT_MAX_QUEUE = 8;
+
+function assistantText(message: unknown): string {
+  if (!message || typeof message !== 'object') return '';
+  const m = message as { role?: unknown; content?: unknown };
+  if (m.role !== 'assistant') return '';
+  if (typeof m.content === 'string') return m.content;
+  if (!Array.isArray(m.content)) return '';
+  return m.content
+    .filter((p): p is { type: 'text'; text: string } => !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'text')
+    .map((p) => p.text)
+    .join('');
+}
+
+function needsApprovalFromResult(result: unknown): { code: string; message: string; hint?: string } | undefined {
+  // Tool results carry the Python envelope in `details`.
+  const details = (result as { details?: unknown } | undefined)?.details as
+    | { ok?: boolean; error?: { code: string; message: string; hint?: string } }
+    | undefined;
+  if (details?.ok === false && details.error?.code === 'NEEDS_APPROVAL') return details.error;
+  return undefined;
+}
+
+/**
+ * Per-conversation session registry. Prompts to the same conversation are
+ * serialized via a promise chain: a prompt arriving while a turn streams is
+ * queued and delivered as `followUp` once the current turn settles (Pi's own
+ * queue semantics); use POST /agent/cancel to abort instead of queueing.
+ */
+export class SessionManagerRegistry {
+  readonly #map = new Map<string, ConversationEntry>();
+  /** D-M8: last-activity per conversation for idle eviction. */
+  readonly #lastActive = new Map<string, number>();
+  /** M17: conversationId -> in-flight creation (concurrent first turns dedupe). */
+  readonly #creating = new Map<string, Promise<ConversationEntry>>();
+  readonly #config: SidecarConfig;
+  readonly #cwd: string;
+  readonly #agentDir: string;
+  /** Per-conversation loaded-skill guard state (in-memory only; see tools.ts). */
+  readonly skillGuard = new LoadedSkillRegistry();
+  #modelRuntime: Promise<ModelRuntime> | undefined;
+  #resolvedModel: { provider: string; id: string } | undefined;
+  #modelError: string | undefined;
+  #faux: FauxProviderHandle | undefined;
+
+  constructor(config: SidecarConfig) {
+    this.#config = config;
+    this.#cwd = config.cwd ?? process.cwd();
+    this.#agentDir = mkdtempSync(join(tmpdir(), 'wwp-agent-sidecar-'));
+    // D-M8: periodic idle eviction (default 30 min, never evict busy/queued).
+    const idleMs = config.idleEvictMs ?? 30 * 60 * 1000;
+    if (idleMs > 0) {
+      this.#evictTimer = setInterval(() => this.evictIdle(idleMs), Math.min(idleMs, 5 * 60 * 1000));
+      this.#evictTimer.unref?.();
+    }
+  }
+
+  #evictTimer: ReturnType<typeof setInterval> | undefined;
+
+  /** Evict idle (not streaming, no queued) conversations older than idleMs. */
+  evictIdle(idleMs: number): number {
+    const now = Date.now();
+    let evicted = 0;
+    for (const [id, entry] of [...this.#map]) {
+      const last = this.#lastActive.get(id) ?? 0;
+      if (entry.queued === 0 && !entry.session.isStreaming && now - last > idleMs) {
+        this.dispose(id);
+        evicted++;
+      }
+    }
+    return evicted;
+  }
+
+  get size(): number {
+    return this.#map.size;
+  }
+
+  /** Bridge config handed to every tool's execute(). */
+  toolBridge(): ToolBridgeConfig {
+    return {
+      studioBaseUrl: this.#config.studioBaseUrl,
+      ...(this.#config.studioToken ? { studioToken: this.#config.studioToken } : {}),
+    };
+  }
+
+  async #runtime(): Promise<ModelRuntime> {
+    if (!this.#modelRuntime) {
+      const creation = (async () => {
+        const runtime = await ModelRuntime.create({ refreshOnCreate: false });
+        if (this.#config.fakeModel) {
+          // Local smoke/tests only (pi-ai 1.10.0 exports fauxProvider from
+          // the main entry). Default script: user turn -> list_wallpapers
+          // tool call (exercises the TOOL_UNAVAILABLE path when Python is
+          // down); tool result -> short text reply. The smoke test overrides
+          // session.agent.streamFunction with its own script.
+          const faux: FauxProviderHandle = fauxProvider({
+            provider: 'wwp-fake',
+            api: 'wwp-fake-api',
+            models: [{ id: 'wwp-fake-model', name: 'WWP Fake Model', reasoning: false }],
+          });
+          this.#faux = faux;
+          const script = (
+            context: Parameters<Parameters<FauxProviderHandle['setResponses']>[0][number] extends never ? never : (c: { messages: readonly { role?: string }[] }) => unknown>[0],
+          ): ReturnType<typeof fauxAssistantMessage> => {
+            const last = context.messages.at(-1) as { role?: string } | undefined;
+            if (last?.role === 'toolResult') return fauxAssistantMessage('（fake model）已收到工具结果。');
+            return fauxAssistantMessage([fauxToolCall('list_wallpapers', {})], { stopReason: 'toolUse' });
+          };
+          // faux queues are consumed per call; repeat the script so later
+          // prompts on the same registry still get a full turn.
+          faux.setResponses([script, script, script, script]);
+          runtime.registerNativeProvider(faux.provider);
+          this.#resolvedModel = { provider: 'wwp-fake', id: 'wwp-fake-model' };
+        } else {
+          // Reuse the local Responses endpoint and prefer its file credential.
+          // Registration does not persist credentials in Pi or the repository.
+          const local = readLocalCodexConfig();
+          if (local) {
+            const provider = createProvider({
+              id: 'wwp-codex',
+              name: 'Local Codex',
+              baseUrl: local.baseUrl,
+              auth: { apiKey: localCodexAuth() },
+              models: [
+                {
+                  id: local.model,
+                  name: local.model,
+                  api: 'openai-responses',
+                  provider: 'wwp-codex',
+                  baseUrl: local.baseUrl,
+                  reasoning: true,
+                  input: ['text', 'image'],
+                  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+                  contextWindow: 272000,
+                  maxTokens: 128000,
+                } as never,
+              ],
+              api: openAIResponsesApi(),
+            });
+            runtime.registerNativeProvider(provider);
+            this.#resolvedModel = { provider: 'wwp-codex', id: local.model };
+          }
+        }
+        return runtime;
+      })();
+      this.#modelRuntime = creation;
+      // D-M3: never cache a rejected runtime promise forever — clear on
+      // failure so the next caller retries (concurrent first callers still
+      // share `creation` and cannot double-create).
+      creation.catch(() => {
+        if (this.#modelRuntime === creation) this.#modelRuntime = undefined;
+      });
+    }
+    return this.#modelRuntime;
+  }
+
+  /**
+   * Resolve the model for new sessions.
+   * - fake mode: the faux provider's model.
+   * - WWP_AGENT_MODEL=provider/id: that catalog model (auth checked lazily by Pi).
+   * - unset: prefer local Codex config, otherwise let createAgentSession pick
+   *   a Pi default; a rejection becomes MODEL_UNAVAILABLE.
+   */
+  async resolveModel(): Promise<{ provider: string; id: string } | undefined> {
+    if (this.#config.fakeModel) {
+      await this.#runtime();
+      return this.#resolvedModel;
+    }
+    const ref = this.#config.modelRef?.trim();
+    if (ref) {
+      const slash = ref.indexOf('/');
+      if (slash <= 0 || slash === ref.length - 1) {
+        this.#modelError = `WWP_AGENT_MODEL 格式应为 provider/model-id，当前为 "${ref}"`;
+        throw new SidecarError('MODEL_UNAVAILABLE', this.#modelError, '例如 WWP_AGENT_MODEL=anthropic/claude-sonnet-4-5');
+      }
+      const provider = ref.slice(0, slash);
+      const id = ref.slice(slash + 1);
+      const runtime = await this.#runtime();
+      const model = runtime.getModel(provider, id);
+      if (!model) {
+        this.#modelError = `模型 ${ref} 不在 Pi 目录中（provider 未知或 id 不存在）`;
+        throw new SidecarError('MODEL_UNAVAILABLE', this.#modelError, '确认 provider 与 model id，或改用 WWP_AGENT_MODEL 的默认解析');
+      }
+      this.#resolvedModel = { provider, id };
+      return this.#resolvedModel;
+    }
+    // No explicit model: prefer the locally registered Codex endpoint.
+    await this.#runtime();
+    if (this.#resolvedModel) return this.#resolvedModel;
+    return undefined;
+  }
+
+  /** Check local model/credential configuration, without a billable API request. */
+  async health(): Promise<{ ok: boolean; model?: string; error?: string }> {
+    try {
+      const runtime = await this.#runtime();
+      if (this.#config.fakeModel) {
+        return { ok: true, model: this.#resolvedModel ? `${this.#resolvedModel.provider}/${this.#resolvedModel.id}` : 'wwp-fake/wwp-fake-model' };
+      }
+      const ref = this.#config.modelRef?.trim();
+      if (ref) {
+        await this.resolveModel();
+        const ok = this.#resolvedModel ? Boolean(await runtime.checkAuth(this.#resolvedModel.provider)) : false;
+        return ok
+          ? { ok: true, model: ref }
+          : { ok: false, model: ref, error: `模型 ${ref} 未配置凭据/未登录（provider=${this.#resolvedModel?.provider}）` };
+      }
+      // Default: report the locally registered Codex endpoint when present
+      // (it is the intended production path), else the Pi catalog default.
+      if (this.#resolvedModel) {
+        const ok = Boolean(await runtime.checkAuth(this.#resolvedModel.provider));
+        return ok
+          ? { ok: true, model: `${this.#resolvedModel.provider}/${this.#resolvedModel.id}` }
+          : { ok: false, model: `${this.#resolvedModel.provider}/${this.#resolvedModel.id}`, error: `本地 Codex 模型未配置凭据（provider=${this.#resolvedModel.provider}），请确认 CODEX_HOME 下的 auth.json 或 OPENAI_API_KEY` };
+      }
+      const available = await runtime.getAvailable();
+      if (available.length === 0) {
+        return {
+          ok: false,
+          error:
+            '无可用模型：未设置 WWP_AGENT_MODEL 且 Pi 默认目录中没有已配置凭据的模型。请登录 provider 或设置 WWP_AGENT_MODEL=provider/model-id',
+        };
+      }
+      const first = available[0]!;
+      return { ok: true, model: `${first.provider}/${first.id}` };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  async #getOrCreate(
+    conversationId: string,
+    hints: TurnContextHints,
+    onEvent: (e: NormalizedEvent) => void,
+  ): Promise<ConversationEntry> {
+    const existing = this.#map.get(conversationId);
+    if (existing) {
+      // M13: rebind the live subscriber to this turn's callback (production
+      // JSON path passes a no-op; NDJSON passes its writer).
+      existing.onEvent = onEvent;
+      return existing;
+    }
+    // M17: concurrent first turns for one conversation share one creation.
+    const inflight = this.#creating.get(conversationId);
+    if (inflight) {
+      const entry = await inflight;
+      entry.onEvent = onEvent;
+      return entry;
+    }
+    const creation = this.#createEntry(conversationId, hints, onEvent);
+    this.#creating.set(conversationId, creation);
+    try {
+      return await creation;
+    } finally {
+      this.#creating.delete(conversationId);
+    }
+  }
+
+  async #createEntry(
+    conversationId: string,
+    hints: TurnContextHints,
+    onEvent: (e: NormalizedEvent) => void,
+  ): Promise<ConversationEntry> {
+    const runtime = await this.#runtime();
+    let model: Awaited<ReturnType<ModelRuntime['getModel']>> | undefined;
+    const resolved = await this.resolveModel().catch((err: unknown) => {
+      if (err instanceof SidecarError) throw err;
+      throw new SidecarError('MODEL_UNAVAILABLE', err instanceof Error ? err.message : String(err), '请先登录 provider 或设置 WWP_AGENT_MODEL');
+    });
+    if (resolved) {
+      model = runtime.getModel(resolved.provider, resolved.id);
+    }
+
+    const bridge = this.toolBridge();
+    // Observer wired after entry creation so tool records land in the current turn.
+    let entryRef: ConversationEntry | undefined;
+    const tools = buildTools(bridge, conversationId, (rec) => {
+      if (entryRef) entryRef.turn.toolCalls.push(rec);
+    }, this.skillGuard);
+
+    const loader = new DefaultResourceLoader({
+      cwd: this.#cwd,
+      agentDir: this.#agentDir,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      // M14: bake BASE only (no current_work_id); the current work travels
+      // per-turn via buildTurnContext, so switching works never conflicts.
+      systemPromptOverride: () => BASE_SYSTEM_PROMPT,
+    });
+    await loader.reload();
+
+    const { session } = await createAgentSession({
+      cwd: this.#cwd,
+      agentDir: this.#agentDir,
+      ...(model ? { model } : {}),
+      modelRuntime: runtime,
+      resourceLoader: loader,
+      settingsManager: SettingsManager.inMemory({
+        retry: { enabled: false, provider: { maxRetries: 0 } },
+      }),
+      sessionManager: SessionManager.inMemory(this.#cwd),
+      // Domain tools ONLY. Empty allowlist would disable custom tools too
+      // (sdk.d.ts: "An empty list, like noTools:'all', disables MCP tools too"
+      // and only matching tools are enabled), so list exactly our tools and
+      // denylist every built-in coding tool as a second guard.
+      tools: [...DOMAIN_TOOL_NAMES],
+      excludeTools: [...BUILTIN_TOOL_NAMES],
+      customTools: tools,
+      thinkingLevel: 'off',
+    });
+
+    const entry: ConversationEntry = {
+      session,
+      unsubscribe: () => {},
+      queue: Promise.resolve(),
+      queued: 0,
+      turn: { text: '', toolCalls: [] },
+      onEvent,
+    };
+    entryRef = entry;
+
+    const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
+      this.#project(entry, conversationId, event, entry.onEvent ?? onEvent);
+    });
+    entry.unsubscribe = unsubscribe;
+    this.#map.set(conversationId, entry);
+    return entry;
+  }
+
+  #project(
+    entry: ConversationEntry,
+    conversationId: string,
+    event: AgentSessionEvent,
+    emit: (e: NormalizedEvent) => void,
+  ): void {
+    switch (event.type) {
+      case 'message_update': {
+        const ame = event.assistantMessageEvent as { type?: string; delta?: string } | undefined;
+        if (ame?.type === 'text_delta' && typeof ame.delta === 'string') {
+          entry.turn.text += ame.delta;
+          emit({ type: 'message.delta', conversation_id: conversationId, delta: ame.delta });
+        }
+        break;
+      }
+      case 'message_end': {
+        const message = event.message as { role?: string; stopReason?: string; errorMessage?: string };
+        if (message.role === 'assistant' && (message.stopReason === 'error' || message.stopReason === 'aborted')) {
+          entry.fatal ??= {
+            code: message.stopReason === 'aborted' ? 'CANCELLED' : 'TURN_FAILED',
+            message: message.errorMessage || '模型请求未完成',
+          };
+        }
+        break;
+      }
+      case 'tool_execution_start': {
+        emit({ type: 'tool.started', conversation_id: conversationId, name: event.toolName, args: event.args });
+        break;
+      }
+      case 'tool_execution_end': {
+        const approval = event.isError ? needsApprovalFromResult((event as { result?: unknown }).result) : undefined;
+        const rec = entry.turn.toolCalls.find((t) => t.name === event.toolName && t.ok === !event.isError);
+        emit({
+          type: 'tool.completed',
+          conversation_id: conversationId,
+          name: event.toolName,
+          ok: !event.isError,
+          ...(event.isError ? { error_code: rec?.error_code ?? approval?.code ?? 'TOOL_ERROR' } : {}),
+        });
+        if (approval) {
+          entry.turn.pending = { kind: 'approval', tool: event.toolName, error: approval };
+          emit({ type: 'approval.requested', conversation_id: conversationId, tool: event.toolName, error: approval });
+        }
+        // Choice card (§1.4, third capture chain): independent of approval —
+        // a turn may carry a gate card AND a question card. Same-turn repeat
+        // calls are last-wins (earlier records stay in tool_calls as trace).
+        if (!event.isError && rec?.question_request) {
+          entry.turn.question = rec.question_request as QuestionRequest;
+          emit({ type: 'question.requested', conversation_id: conversationId, question_request: entry.turn.question });
+        } else if (!event.isError && rec?.needs_approval) {
+          // D-M6 success path: tool succeeded but flags needs_approval —
+          // surface it as pending_interaction instead of dropping it.
+          const data = rec.needs_approval as Record<string, unknown>;
+          const pend = (data?.pending_interactions as unknown[])?.[0] ?? (data?.pending_interaction as unknown);
+          entry.turn.needsApproval = (pend && typeof pend === 'object'
+            ? pend
+            : { kind: 'needs_approval', tool: event.toolName, data }) as PromptResult['pending_interaction'];
+          emit({ type: 'approval.requested', conversation_id: conversationId, tool: event.toolName, error: { code: 'NEEDS_APPROVAL', message: '工具返回需要用户确认（needs_approval）' } });
+        }
+        break;
+      }
+      case 'agent_end': {
+        // D-L4(B-B64): only adopt agent_end text when the accumulated stream
+        // is empty — overwriting loses tool-loop intermediate text deltas.
+        if (!entry.turn.text) {
+          const messages = (event as { messages?: unknown[] }).messages ?? [];
+          for (let i = messages.length - 1; i >= 0; i--) {
+            const text = assistantText(messages[i]);
+            if (text) {
+              entry.turn.text = text;
+              break;
+            }
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /**
+   * Run one user turn. Same-conversation prompts are serialized; a prompt
+   * arriving mid-stream is queued and delivered with Pi's `followUp`
+   * streamingBehavior once the current turn settles. The returned promise
+   * resolves with that turn's reply + tool calls (never throws for model /
+   * tool failures — those are structured `error` fields).
+   */
+  async prompt(
+    conversationId: string,
+    message: string,
+    hints: TurnContextHints,
+    onEvent: (e: NormalizedEvent) => void,
+  ): Promise<PromptResult> {
+    const maxQueue = this.#config.maxQueue ?? DEFAULT_MAX_QUEUE;
+    // Create/resolve first so queue accounting is per live session.
+    let entry: ConversationEntry;
+    try {
+      entry = await this.#getOrCreate(conversationId, hints, onEvent);
+    } catch (err) {
+      if (err instanceof SidecarError) {
+        return { reply: '', tool_calls: [], error: { code: err.code, message: err.message, ...(err.hint ? { hint: err.hint } : {}) } };
+      }
+      return {
+        reply: '',
+        tool_calls: [],
+        error: {
+          code: 'MODEL_UNAVAILABLE',
+          message: err instanceof Error ? err.message : String(err),
+          hint: '无可用模型或未登录：请登录 provider（如 PI 登录）或设置 WWP_AGENT_MODEL=provider/model-id 后重试',
+        },
+      };
+    }
+
+    if (entry.queued >= maxQueue) {
+      return {
+        reply: '',
+        tool_calls: [],
+        error: {
+          code: 'QUEUE_FULL',
+          message: `会话 ${conversationId} 排队已满 (>${maxQueue})`,
+          hint: '等待当前轮次完成，或 POST /agent/cancel 取消后再发',
+        },
+      };
+    }
+
+    const run = async (): Promise<PromptResult> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      entry.turn = { text: '', toolCalls: [], pending: undefined };
+      // D-H4: a queued turn must honour a prior cancel — do NOT clear a
+      // CANCELLED fatal at run start; only clear it once the queue drains.
+      const priorFatal = (entry as { fatal?: { code: string } }).fatal;
+      if (priorFatal?.code === 'CANCELLED') {
+        entry.turn = { text: '', toolCalls: [] };
+        onEvent({ type: 'turn.cancelled', conversation_id: conversationId });
+        return {
+          reply: '',
+          tool_calls: [],
+          error: { code: 'CANCELLED', message: '已被用户取消' },
+        };
+      }
+      entry.fatal = undefined;
+      // Read through a typed alias: TS narrows `entry.fatal` to `undefined`
+      // after the assignment above and would refuse later reads in this
+      // closure, even though cancel() mutates it concurrently.
+      const readFatal = (): { code: string; message: string; hint?: string } | undefined =>
+        (entry as { fatal?: { code: string; message: string; hint?: string } }).fatal;
+      const text = buildTurnContext(hints) ? `${buildTurnContext(hints)}\n\n${message}` : message;
+      // D-H5: per-turn timeout (configurable; default 170s, just under the
+      // gateway's 180s) so an abandoned turn aborts instead of squatting the
+      // queue until QUEUE_FULL. Request-close also aborts (see index.ts).
+      const timeoutMs = this.#config.turnTimeoutMs ?? 170_000;
+      const timeoutPromise = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          entry.fatal = { code: 'TURN_TIMEOUT', message: `本轮已超时（${Math.round(timeoutMs / 1000)}s）已自动取消` };
+          entry.session.abort().catch(() => {});
+          reject(new Error('TURN_TIMEOUT'));
+        }, timeoutMs);
+      });
+      try {
+        const streaming = entry.session.isStreaming;
+        await Promise.race([
+          (async () => {
+            await entry.session.prompt(text, streaming ? { streamingBehavior: 'followUp' } : undefined);
+            await entry.session.waitForIdle();
+          })(),
+          timeoutPromise,
+        ]);
+      } catch (err) {
+        const fatalNow = readFatal();
+        const code = fatalNow?.code ?? 'TURN_FAILED';
+        const msg = fatalNow?.message ?? (err instanceof Error ? err.message : String(err));
+        if (code === 'CANCELLED') onEvent({ type: 'turn.cancelled', conversation_id: conversationId });
+        else onEvent({ type: 'turn.failed', conversation_id: conversationId, error_code: code, message: msg });
+        return {
+          reply: entry.turn.text,
+          tool_calls: entry.turn.toolCalls,
+          ...(entry.turn.pending ? { pending_interaction: entry.turn.pending } : {}),
+          ...(entry.turn.needsApproval ? { pending_interaction: entry.turn.needsApproval } : {}),
+          ...(entry.turn.question ? { question_request: entry.turn.question } : {}),
+          error: { code, message: msg, ...(fatalNow?.hint ? { hint: fatalNow.hint } : {}) },
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const fatalAfter = readFatal();
+      if (fatalAfter) {
+        const fatalNow: { code: string; message: string; hint?: string } = fatalAfter;
+        if (fatalNow.code === 'CANCELLED') onEvent({ type: 'turn.cancelled', conversation_id: conversationId });
+        else onEvent({ type: 'turn.failed', conversation_id: conversationId, error_code: fatalNow.code, message: fatalNow.message });
+        return {
+          reply: entry.turn.text,
+          tool_calls: entry.turn.toolCalls,
+          ...(entry.turn.pending ? { pending_interaction: entry.turn.pending } : {}),
+          // Parity fix (§1.4): this fatal path previously dropped
+          // needsApproval (present in the other two assemblies) — a
+          // cancelled/timed-out turn could swallow a gate card. Carry all
+          // three so timeout/cancel never eats the question card either.
+          ...(entry.turn.needsApproval ? { pending_interaction: entry.turn.needsApproval } : {}),
+          ...(entry.turn.question ? { question_request: entry.turn.question } : {}),
+          error: { code: fatalNow.code, message: fatalNow.message, ...(fatalNow.hint ? { hint: fatalNow.hint } : {}) },
+        };
+      }
+      return {
+        reply: entry.turn.text,
+        tool_calls: entry.turn.toolCalls,
+        ...(entry.turn.pending ? { pending_interaction: entry.turn.pending } : {}),
+        ...(entry.turn.needsApproval ? { pending_interaction: entry.turn.needsApproval } : {}),
+        ...(entry.turn.question ? { question_request: entry.turn.question } : {}),
+      };
+    };
+
+    this.#lastActive.set(conversationId, Date.now());
+    entry.queued += 1;
+    const resultPromise = entry.queue.then(run, run);
+    entry.queue = resultPromise.then(
+      () => { entry.queued -= 1; },
+      () => { entry.queued -= 1; },
+    );
+    return resultPromise;
+  }
+
+  /** Abort the current turn for a conversation (and drop its queued prompts' runs). */
+  async cancel(conversationId: string): Promise<boolean> {
+    const entry = this.#map.get(conversationId);
+    if (!entry) return false;
+    entry.fatal = { code: 'CANCELLED', message: '已被用户取消' };
+    try {
+      await entry.session.abort();
+    } catch {
+      /* abort is best-effort; the turn promise still settles via waitForIdle */
+    }
+    return true;
+  }
+
+  /** Active tool names on a session (smoke test: built-ins must be absent). */
+  activeToolNames(conversationId: string): string[] | undefined {
+    const entry = this.#map.get(conversationId);
+    if (!entry) return undefined;
+    return entry.session.agent.state.tools.map((t) => t.name);
+  }
+
+  /** Live AgentSession for a conversation (smoke tests override streamFunction). */
+  getSession(conversationId: string): AgentSession | undefined {
+    return this.#map.get(conversationId)?.session;
+  }
+
+  /** Script the fake provider's next responses (WWP_AGENT_FAKE_MODEL=1 only). */
+  setFakeResponses(responses: Parameters<FauxProviderHandle['setResponses']>[0]): void {
+    this.#faux?.setResponses(responses);
+  }
+
+  /** Dispose and forget one conversation's session. */
+  dispose(conversationId: string): void {
+    const entry = this.#map.get(conversationId);
+    if (!entry) return;
+    this.#map.delete(conversationId);
+    this.#lastActive.delete(conversationId);
+    this.skillGuard.clear(conversationId);
+    try {
+      entry.unsubscribe();
+    } catch {
+      /* noop */
+    }
+    try {
+      entry.session.dispose();
+    } catch {
+      /* noop */
+    }
+  }
+
+  disposeAll(): void {
+    for (const id of [...this.#map.keys()]) this.dispose(id);
+    if (this.#evictTimer) { clearInterval(this.#evictTimer); this.#evictTimer = undefined; }
+    // D-M8: remove the temp agentDir created in the constructor.
+    try {
+      rmSync(this.#agentDir, { recursive: true, force: true });
+    } catch {
+      /* best-effort cleanup */
+    }
+  }
+}
+

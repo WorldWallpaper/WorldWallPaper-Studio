@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.request import Request, urlopen
 
 from wwp_preview import create_server
-from workbench import evolution
+from workbench import evolution, pipeline
 
 
 class WorkbenchEvolutionTest(unittest.TestCase):
@@ -55,7 +55,8 @@ class WorkbenchEvolutionTest(unittest.TestCase):
         self.assertNotIn("[EVO-005 ·", skill_after["body"])
 
     def test_chat_revision_expands_intent_and_distills_skill_badge(self):
-        created = self.api_post("pipeline/create", {"id": "ferry_demo", "idea": "日式木版画暮色渡轮水面"})
+        # Fixture via internal API (no user-facing pipeline/create route).
+        created = pipeline.create_from_idea(self.server.studio, "日式木版画暮色渡轮水面", "ferry_demo")
         self.assertEqual(created["id"], "ferry_demo")
 
         prompt = (
@@ -115,7 +116,7 @@ class WorkbenchEvolutionTest(unittest.TestCase):
         self.assertTrue(strong["passed"])
 
     def test_cancel_turn_and_delete_thread(self):
-        self.api_post("pipeline/create", {"id": "stop_demo", "idea": "星空风铃"})
+        pipeline.create_from_idea(self.server.studio, "星空风铃", "stop_demo")
         created_th = self.api_post("pipeline/create-thread", {"id": "stop_demo", "scope": "implementation", "title": "测试线程"})
         tid = created_th["thread_id"]
 
@@ -149,7 +150,7 @@ class WorkbenchEvolutionTest(unittest.TestCase):
         self.assertFalse(any(t["id"] == tid for t in deleted["record"]["threads"]))
 
     def test_chat_rewind_to_concept_bumps_version_and_stage(self):
-        self.api_post("pipeline/create", {"id": "rewind_demo", "idea": "日式木版画渡轮"})
+        pipeline.create_from_idea(self.server.studio, "日式木版画渡轮", "rewind_demo")
         detail = self.api_get("pipeline/detail?id=rewind_demo")
         v_before = detail["record"]["version"]
 

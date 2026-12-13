@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ArrowLeft, ArrowUpRight, ChevronDown, Flame, Plus, RefreshCw, Sparkles } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, ChevronDown, RefreshCw, Sparkles } from "lucide-react";
 import { studioGet, studioPost } from "@/lib/client";
 import { shortDate } from "@/lib/helpers";
 import {
@@ -25,18 +25,19 @@ const CATEGORIES = ["全部领域", "艺术", "动画", "电竞", "运动"];
 export function TrendsView({
   trendId,
   navigate,
+  navigateWithPrefill,
   notify,
   refreshTick,
 }: {
   trendId: string;
   navigate: (hash: string) => void;
+  navigateWithPrefill?: (hash: string, text: string) => void;
   notify: (msg: string) => void;
   refreshTick: number;
 }) {
   const [feed, setFeed] = useState<any>(null);
   const [tab, setTab] = useState<string>("current");
   const [category, setCategory] = useState<string>("全部领域");
-  const [ideaText, setIdeaText] = useState("");
   const [busyKey, setBusyKey] = useState<string>("");
   const [cfgOpen, setCfgOpen] = useState(false);
 
@@ -48,6 +49,25 @@ export function TrendsView({
   useEffect(() => {
     load().catch((e) => notify(e.message));
   }, [refreshTick]);
+
+  // D-M15: while a refresh is collecting, poll to a terminal state instead
+  // of leaving `refreshing` stuck forever.
+  useEffect(() => {
+    if (!feed?.refreshing) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      try {
+        const data = await studioGet("trends/list");
+        if (cancelled) return;
+        setFeed(data);
+        if (!data?.refreshing) window.clearInterval(timer);
+      } catch {}
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [feed?.refreshing]);
 
   if (!feed) {
     return <p className="text-sm text-muted-foreground">正在加载热点数据…</p>;
@@ -68,27 +88,11 @@ export function TrendsView({
       });
       if (act === "adopt") {
         notify("已选为选题并启动自动规划");
-        navigate(`pipeline/${encodeURIComponent(res.topic_id)}`);
+        navigate(`chat/${encodeURIComponent(res.topic_id)}`);
       } else {
         notify(act === "ignore" ? "已移入忽略列表" : "已恢复到待筛选");
         await load();
       }
-    } catch (err: any) {
-      notify(err.message);
-    } finally {
-      setBusyKey("");
-    }
-  };
-
-  const handleDirectCreate = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!ideaText.trim() || busyKey) return;
-    setBusyKey("@create");
-    try {
-      const created = await studioPost("pipeline/create", { idea: ideaText.trim() });
-      setIdeaText("");
-      notify("已立项并生成初始规划");
-      navigate(`pipeline/${encodeURIComponent(created.id)}`);
     } catch (err: any) {
       notify(err.message);
     } finally {
@@ -145,8 +149,8 @@ export function TrendsView({
               </div>
               <div className="flex flex-wrap items-center gap-2.5 pt-1">
                 {row.status === "adopted" ? (
-                  <Button onClick={() => navigate(`pipeline/${encodeURIComponent(row.topic_id)}`)}>
-                    进入壁纸流水线 →
+                  <Button onClick={() => navigate(`chat/${encodeURIComponent(row.topic_id)}`)}>
+                    进入对话创作 →
                   </Button>
                 ) : (
                   <Button data-act="adopt" disabled={busyKey === row.id} onClick={() => handleAction("adopt", row)}>
@@ -207,23 +211,6 @@ export function TrendsView({
           </Button>
         )}
       </div>
-
-      <Card>
-        <CardContent className="p-4">
-          <form onSubmit={handleDirectCreate} className="flex flex-wrap items-center gap-2.5">
-            <Flame className="h-4 w-4 text-muted-foreground shrink-0" />
-            <Input
-              value={ideaText}
-              onChange={(e) => setIdeaText(e.target.value)}
-              placeholder="直接用我的想法立项（可顺手贴 B 站 / 小红书参考链接），AI 自动起草规划与属性…"
-              className="flex-1 min-w-[260px]"
-            />
-            <Button type="submit" disabled={!ideaText.trim() || busyKey === "@create"}>
-              <Plus className="h-4 w-4" /> 立即立项
-            </Button>
-          </form>
-        </CardContent>
-      </Card>
 
       <div className="flex flex-wrap items-center justify-between gap-3">
         <Tabs value={tab} onValueChange={setTab}>
@@ -290,9 +277,9 @@ export function TrendsView({
                   <Button
                     size="sm"
                     className="flex-1"
-                    onClick={() => navigate(`pipeline/${encodeURIComponent(row.topic_id)}`)}
+                    onClick={() => navigate(`chat/${encodeURIComponent(row.topic_id)}`)}
                   >
-                    进入流水线 →
+                    进入对话 →
                   </Button>
                 ) : row.status === "ignored" ? (
                   <Button
@@ -321,6 +308,17 @@ export function TrendsView({
                       onClick={() => handleAction("ignore", row)}
                     >
                       忽略
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const pre = `${row.idea || row.title} ${row.url || ""}`.trim();
+                        if (navigateWithPrefill) navigateWithPrefill("chat", pre);
+                        else navigate("chat");
+                      }}
+                    >
+                      带到对话
                     </Button>
                   </>
                 )}

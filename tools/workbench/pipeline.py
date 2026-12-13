@@ -36,6 +36,68 @@ class PipelineError(ValueError):
         self.status = status
 
 
+def _workspace_meta_path(ctx) -> Path:
+    return (ctx.data / ".workspace.json").resolve()
+
+
+def _stored_workspace_id(ctx) -> str:
+    # M18: workspace_id is persisted in <data>/.workspace.json on first use.
+    # Moving the data directory keeps the stored id (no path-derived drift);
+    # existing conversations keep matching without any data wipe/migration.
+    try:
+        raw = json.loads(_workspace_meta_path(ctx).read_text(encoding="utf-8-sig"))
+        wid = schema.clean_str(raw.get("workspace_id", ""), 120) if isinstance(raw, dict) else ""
+        return wid
+    except Exception:
+        return ""
+
+
+def _persist_workspace_id(ctx, workspace_id: str) -> None:
+    try:
+        atomic_write(_workspace_meta_path(ctx), (json.dumps({"workspace_id": workspace_id}, ensure_ascii=False) + "\n").encode("utf-8"))
+    except Exception:
+        pass
+
+
+def current_workspace(ctx) -> dict:
+    """Layer 1 identity: the one Studio workspace that owns every conversation and wallpaper.
+
+    ``workspace_id`` is persisted at ``<data>/.workspace.json`` (created once
+    from the resolved data-root digest). Moving the data directory therefore
+    keeps the same workspace_id and conversations survive; a pre-existing
+    install without the meta file derives the id from its current path once,
+    and legacy conversations stamped with a path-derived id are re-bound on
+    load (see load_conversation). Individual wallpapers stay wid-addressed.
+    """
+    root_value = str(ctx.data.resolve())
+    stored = _stored_workspace_id(ctx)
+    if stored:
+        workspace_id = stored
+    else:
+        digest = hashlib.sha256(root_value.encode("utf-8")).hexdigest()[:12]
+        workspace_id = f"ws_{digest}"
+        _persist_workspace_id(ctx, workspace_id)
+    label = "演示项目" if ctx.demo else "本地工作区"
+    return {
+        "workspace_id": workspace_id,
+        "label": label,
+        "data_root": root_value,
+        "root": str(ctx.root.resolve()),
+        "demo": bool(ctx.demo),
+    }
+
+
+def _validate_workspace_id(ctx, value) -> str:
+    expected = current_workspace(ctx)["workspace_id"]
+    got = schema.clean_str(value or "", 120)
+    if not got:
+        # Backwards-compatible default for callers predating layered storage.
+        return expected
+    if got != expected:
+        raise PipelineError("workspace_id 与当前工作台不一致，请刷新页面后重试。", 409)
+    return got
+
+
 def wallpaper_file(ctx, wid: str) -> Path:
     wid = schema.clean_str(wid, 96)
     if not schema.ID_RX.fullmatch(wid):
@@ -500,115 +562,265 @@ def _heuristic_initial_draft(idea: str, trend_row: dict | None = None) -> tuple[
     return attrs, plan
 
 
-def _run_ai_draft(ctx, wid: str, instruction: str, thread_id: str = "", msg_id: str = ""):
-    path = wallpaper_file(ctx, wid)
-    try:
-        rec, _ = load_record(ctx, wid)
-        job_id = rec["jobs"]["draft"]["id"]
-        old_attrs = copy.deepcopy(rec["attributes"])
-        old_plan = copy.deepcopy(rec["plan"])
+def _reference_plan_context(ctx, rec: dict, *, schedule: bool) -> tuple[list[Path], list[dict], bool]:
+    """Collect cached visual-reference frames/observations for a (draft) record.
 
-        files: list[Path] = []
-        observations = []
-        moving = False
-        visual_refs = [r for r in rec["plan"]["references"] if r.get("kind") == "visual" and r.get("url")]
-        if visual_refs:
-            chat_threads.push_step(ctx, wid, thread_id, msg_id, f"正在提取并分析 {len(visual_refs)} 条视觉参考画面…")
-        for ref in visual_refs:
+    With ``schedule=False`` this is read-only — safe for explicit draft_*
+    tools which must not write the archive (or spawn extraction jobs against
+    it) just to look at cached frames.
+    """
+    wid = rec["id"]
+    files: list[Path] = []
+    observations: list[dict] = []
+    moving = False
+    visual_refs = [r for r in rec["plan"]["references"] if r.get("kind") == "visual" and r.get("url")]
+    for ref in visual_refs:
+        if schedule:
             fut = reference_frames.schedule(ctx, wid, ref["url"])
             if fut:
                 fut.result()
-            info = reference_frames.cached(ctx, wid, ref["url"])
-            if info.get("status") == "ready":
-                for f in info.get("frames", []):
-                    fp = ctx.data / f["image"]
-                    if fp.is_file():
-                        files.append(fp)
-                if info.get("analysis"):
-                    observations.append(info["analysis"])
-                if info.get("motion"):
-                    moving = True
+        info = reference_frames.cached(ctx, wid, ref["url"])
+        if info.get("status") == "ready":
+            for f in info.get("frames", []):
+                fp = ctx.data / f["image"]
+                if fp.is_file():
+                    files.append(fp)
+            if info.get("analysis"):
+                observations.append(info["analysis"])
+            if info.get("motion"):
+                moving = True
+    return files, observations, moving
 
-        evo_ctx = evolution.select_context(ctx, rec, "planning", user_note=instruction, bump_hits=True)
-        if evo_ctx["rules"]:
-            codes = ", ".join(r["code"] for r in evo_ctx["rules"][:3])
-            chat_threads.push_step(ctx, wid, thread_id, msg_id, f"已挂载自进化 Skill 准则（{codes}）…")
 
-        provider = trends.read(ctx, "settings", trends.DEFAULT)["ai"]
-        if provider == "off":
-            chat_threads.push_step(ctx, wid, thread_id, msg_id, "当前未开启外部 AI 模型，正在使用内置启发式规则调整规划…")
-            new_attrs, new_plan, reply_text = chat_threads.demo_revise_plan(rec, instruction)
-        else:
-            chat_threads.push_step(ctx, wid, thread_id, msg_id, f"正在调用 {provider} 推导结构化属性与画面修改方案…")
-            th = next((t for t in rec["threads"] if t["id"] == thread_id), None)
-            prior_turns = []
-            if th:
-                for m in th["messages"][-8:]:
-                    if m["content"]:
-                        prior_turns.append(f"{'用户' if m['role'] == 'user' else 'AI'}：{m['content'][:400]}")
+def _plan_candidate(ctx, rec: dict, instruction: str, *, schedule: bool = True, bump_evo_hits: bool = True, prior_turns: list[str] | None = None, progress=None):
+    """Generate a (normalized) plan candidate without writing anything.
 
-            reply_schema = {
-                "type": "object",
-                "properties": {
-                    "reply_summary": {"type": "string"},
-                    "title": {"type": "string"},
-                    "subtitle": {"type": "string"},
-                    "render_stack": {"type": "string", "enum": list(schema.RENDER_STACKS)},
-                    "art_style": {"type": "string"},
-                    "category": {"type": "string"},
-                    "interaction_mode": {"type": "string", "enum": list(schema.INTERACTION_MODES)},
-                    "capabilities": {"type": "array", "items": {"type": "string", "enum": list(schema.CAPABILITIES)}},
-                    "target_aspects": {"type": "array", "items": {"type": "string", "enum": list(schema.ASPECT_IDS)}},
-                    "mood": {"type": "string"},
-                    "requires_action_image": {"type": "boolean"},
-                    "composition": {"type": "string"},
-                    "motion": {"type": "string"},
-                    "storyboard": {"type": "string"},
-                    "linkages": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": [
-                    "reply_summary", "title", "subtitle", "render_stack", "art_style", "category",
-                    "interaction_mode", "capabilities", "target_aspects", "mood",
-                    "requires_action_image", "composition", "motion", "storyboard", "linkages",
-                ],
-                "additionalProperties": False,
-            }
-            prompt = (
-                "你是 WorldWallpaper 动态壁纸主策划。请根据创作想法或对话修改指令，更新壁纸结构化属性与规划方案（中文）。\n"
-                "要求：\n"
-                "1. reply_summary 用 1~3 句自然中文向创作者说明本次具体改了哪些属性或构图细节及其原因。\n"
-                "2. 选定最匹配的 render_stack、art_style、category、interaction_mode、capabilities（从 time/media/weather/alert/layout/gyro 按需勾选）和 target_aspects。\n"
-                "3. composition 写清竖屏视觉焦点、留白（顶部时钟、底部 Dock）及方屏/横屏取景策略。\n"
-                "4. motion 与 linkages（2~3 条「触发 → 可见反馈 → 收束状态」）写清待机微动与交互效果，拒绝单平面微晃伪动态。\n"
-                "5. storyboard 写清翻页/手势转场分镜与需要拆分的图层素材（前后景切层、边缘光影与相对视差）。\n\n"
-                f"{evo_ctx['prompt_block']}\n"
-                f"\n当前档案：{json.dumps({'attributes': rec['attributes'], 'plan': rec['plan']}, ensure_ascii=False)}"
-                f"\n本线程历史对话：{chr(10).join(prior_turns)}"
-                f"\n参考画面观察：{json.dumps(observations, ensure_ascii=False)}"
-                f"\n本轮指令：{instruction}"
-            )
-            result = trends.structured_reply(
-                prompt, reply_schema, provider, images=files[:12], cancel_key=f"{wid}:{thread_id or 'draft'}"
-            )
-            new_attrs = schema.normalize_attributes({
-                k: result[k] for k in ("render_stack", "art_style", "category", "interaction_mode", "capabilities", "target_aspects", "mood", "requires_action_image")
-            })
-            if moving:
-                new_attrs["requires_action_image"] = True
-            new_plan = schema.normalize_plan(wid, {
-                "title": result["title"] or rec["plan"]["title"],
-                "subtitle": result["subtitle"],
-                "composition": result["composition"],
-                "motion": result["motion"],
-                "storyboard": result["storyboard"],
-                "linkages": result["linkages"],
-                "references": rec["plan"]["references"],
-            })
-            reply_text = result["reply_summary"]
+    This is the pure core shared by the legacy async draft job (which then
+    persists the result) and the explicit ``draft_plan`` tool (which returns
+    the candidate to the main model for review instead). It never saves the
+    record, never bumps version/stage, and never starts a job.
+
+    ``progress`` (optional callable taking a str) receives human-readable
+    step text for callers that still surface steps (legacy chat path).
+    """
+    wid = rec["id"]
+    files, observations, moving = _reference_plan_context(ctx, rec, schedule=schedule)
+    if files and progress:
+        progress(f"正在提取并分析 {len(files)} 条视觉参考画面…")
+    evo_ctx = evolution.select_context(ctx, rec, "planning", user_note=instruction, bump_hits=bump_evo_hits)
+    if evo_ctx["rules"] and progress:
+        codes = ", ".join(r["code"] for r in evo_ctx["rules"][:3])
+        progress(f"已挂载自进化 Skill 准则（{codes}）…")
+    provider = trends.read(ctx, "settings", trends.DEFAULT)["ai"]
+    if ctx.demo or provider == "off":
+        if progress:
+            progress("当前未开启外部 AI 模型，正在使用内置启发式规则调整规划…" if provider == "off" else "正在使用演示启发式规则生成规划候选稿…")
+        return chat_threads.demo_revise_plan(rec, instruction)
+    if progress:
+        progress(f"正在调用 {provider} 推导结构化属性与画面修改方案…")
+    reply_schema = {
+        "type": "object",
+        "properties": {
+            "reply_summary": {"type": "string"},
+            "title": {"type": "string"},
+            "subtitle": {"type": "string"},
+            "render_stack": {"type": "string", "enum": list(schema.RENDER_STACKS)},
+            "art_style": {"type": "string"},
+            "category": {"type": "string"},
+            "interaction_mode": {"type": "string", "enum": list(schema.INTERACTION_MODES)},
+            "capabilities": {"type": "array", "items": {"type": "string", "enum": list(schema.CAPABILITIES)}},
+            "target_aspects": {"type": "array", "items": {"type": "string", "enum": list(schema.ASPECT_IDS)}},
+            "mood": {"type": "string"},
+            "requires_action_image": {"type": "boolean"},
+            "composition": {"type": "string"},
+            "motion": {"type": "string"},
+            "storyboard": {"type": "string"},
+            "linkages": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": [
+            "reply_summary", "title", "subtitle", "render_stack", "art_style", "category",
+            "interaction_mode", "capabilities", "target_aspects", "mood",
+            "requires_action_image", "composition", "motion", "storyboard", "linkages",
+        ],
+        "additionalProperties": False,
+    }
+    prompt = (
+        "你是 WorldWallpaper 动态壁纸主策划。请根据创作想法或对话修改指令，更新壁纸结构化属性与规划方案（中文）。\n"
+        "要求：\n"
+        "1. reply_summary 用 1~3 句自然中文向创作者说明本次具体改了哪些属性或构图细节及其原因。\n"
+        "2. 选定最匹配的 render_stack、art_style、category、interaction_mode、capabilities（从 time/media/weather/alert/layout/gyro 按需勾选）和 target_aspects。\n"
+        "3. composition 写清竖屏视觉焦点、留白（顶部时钟、底部 Dock）及方屏/横屏取景策略。\n"
+        "4. motion 与 linkages（2~3 条「触发 → 可见反馈 → 收束状态」）写清待机微动与交互效果，拒绝单平面微晃伪动态。\n"
+        "5. storyboard 写清翻页/手势转场分镜与需要拆分的图层素材（前后景切层、边缘光影与相对视差）。\n\n"
+        f"{evo_ctx['prompt_block']}\n"
+        f"\n当前档案：{json.dumps({'attributes': rec['attributes'], 'plan': rec['plan']}, ensure_ascii=False)}"
+        f"\n本线程历史对话：{chr(10).join(prior_turns or [])}"
+        f"\n参考画面观察：{json.dumps(observations, ensure_ascii=False)}"
+        f"\n本轮指令：{instruction}"
+    )
+    result = trends.structured_reply(
+        prompt, reply_schema, provider, images=files[:12], cancel_key=f"{wid}:draft"
+    )
+    new_attrs = schema.normalize_attributes({
+        k: result[k] for k in ("render_stack", "art_style", "category", "interaction_mode", "capabilities", "target_aspects", "mood", "requires_action_image")
+    })
+    if moving:
+        new_attrs["requires_action_image"] = True
+    new_plan = schema.normalize_plan(wid, {
+        "title": result["title"] or rec["plan"]["title"],
+        "subtitle": result["subtitle"],
+        "composition": result["composition"],
+        "motion": result["motion"],
+        "storyboard": result["storyboard"],
+        "linkages": result["linkages"],
+        "references": rec["plan"]["references"],
+    })
+    return new_attrs, new_plan, result["reply_summary"]
+
+
+def _catalog_candidate(ctx, rec: dict, instruction: str, *, bump_evo_hits: bool = False, progress=None):
+    """Generate a (normalized) catalog candidate without writing anything.
+
+    Pure core shared by the legacy async tagging job (which persists) and
+    the explicit ``draft_catalog`` tool (which returns the candidate).
+    """
+    provider = trends.read(ctx, "settings", trends.DEFAULT)["ai"]
+    if ctx.demo or provider == "off":
+        if progress:
+            progress("结合当前实测结果与指令调整标签与适配说明…" if not ctx.demo else "正在使用演示启发式规则生成标签候选稿…")
+        new_cat, reply_text = chat_threads.demo_revise_catalog(rec, instruction)
+        return schema.normalize_catalog(new_cat, rec["attributes"], rec["plan"], rec["delivery"]), reply_text
+    if progress:
+        progress(f"调用 {provider} 优化多维标签与画面比例说明…")
+    reply_schema = {
+        "type": "object",
+        "properties": {
+            "reply_summary": {"type": "string"},
+            "enabled_aspects": {"type": "array", "items": {"type": "string", "enum": list(schema.ASPECT_IDS)}},
+            "aspect_note": {"type": "string"},
+            "style_tags": {"type": "array", "items": {"type": "string"}},
+            "subject_tags": {"type": "array", "items": {"type": "string"}},
+            "feature_tags": {"type": "array", "items": {"type": "string"}},
+            "mood_tags": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["reply_summary", "enabled_aspects", "aspect_note", "style_tags", "subject_tags", "feature_tags", "mood_tags"],
+        "additionalProperties": False,
+    }
+    prompt = (
+        "请根据创作者指令优化这款动态壁纸的适配画面比例与多维标签（中文）。\n"
+        f"当前壁纸：{json.dumps({'attributes': rec['attributes'], 'plan': rec['plan'], 'catalog': rec['catalog']}, ensure_ascii=False)}\n"
+        f"创作者指令：{instruction}"
+    )
+    res = trends.structured_reply(prompt, reply_schema, provider)
+    sha = rec["delivery"].get("sha", "")
+    checks = {m: delivery_checks.report(ctx, sha, m) for m in ("simulator", "device")} if sha else {}
+    new_cat = schema.normalize_catalog(
+        {
+            "confirmed": rec["catalog"].get("confirmed", False),
+            "supported_aspects": [{"id": aid, "enabled": aid in res["enabled_aspects"]} for aid in schema.ASPECT_IDS],
+            "aspect_note": res["aspect_note"],
+            "tags": {
+                "style": res["style_tags"],
+                "subject": res["subject_tags"],
+                "features": res["feature_tags"],
+                "mood": res["mood_tags"],
+            },
+            "archived_paths": rec["catalog"].get("archived_paths", []),
+        },
+        rec["attributes"],
+        rec["plan"],
+        rec["delivery"],
+        checks,
+    )
+    return new_cat, res["reply_summary"]
+
+
+def draft_plan_candidate(ctx, idea: str = "", rec: dict | None = None, instruction: str = "") -> tuple[dict, dict, str]:
+    """Explicit, side-effect-free planning draft (used by the ``draft_plan`` tool).
+
+    Exactly one of ``idea`` (new wallpaper) or ``rec``+``instruction`` (revise)
+    must be supplied. Never writes the archive.
+
+    The sub-model prompt below mirrors the worldwallpaper-planning skill;
+    keep field rules in sync when editing either side.
+    """
+    if rec is not None:
+        if not instruction.strip():
+            raise PipelineError("draft_plan 修改模式需要 instruction。")
+        prior_turns = []
+        th = next((t for t in reversed(rec.get("threads") or []) if t.get("scope") == "planning"), None)
+        if th:
+            for m in th.get("messages", [])[-8:]:
+                if m.get("content"):
+                    prior_turns.append(f"{'用户' if m.get('role') == 'user' else 'AI'}：{m['content'][:400]}")
+        return _plan_candidate(ctx, rec, instruction, schedule=False, bump_evo_hits=False, prior_turns=prior_turns)
+    # New-wallpaper mode: start from the deterministic heuristic skeleton and
+    # let the same generator refine it (demo/off stays heuristic-only).
+    attrs, plan = _heuristic_initial_draft(idea)
+    wid = "wp_draft"
+    synth = schema.normalize_record({
+        "id": wid, "version": 1, "stage": "planning",
+        "attributes": attrs, "plan": {**plan, "references": []},
+        "origin": {"kind": "idea", "idea": idea},
+    })
+    return _plan_candidate(ctx, synth, idea, schedule=False, bump_evo_hits=False, prior_turns=[])
+
+
+def draft_catalog_candidate(ctx, rec: dict, instruction: str) -> tuple[dict, str]:
+    """Explicit, side-effect-free catalog draft (used by ``draft_catalog``).
+
+    The sub-model prompt in _catalog_candidate mirrors the
+    worldwallpaper-catalog skill; keep field rules in sync when editing
+    either side.
+    """
+    return _catalog_candidate(ctx, rec, instruction, bump_evo_hits=False)
+
+
+def _run_ai_draft(ctx, wid: str, instruction: str, thread_id: str = "", msg_id: str = ""):
+    path = wallpaper_file(ctx, wid)
+    base_version = None
+    base_digest = None
+    job_id = None
+    try:
+        rec, _ = load_record(ctx, wid)
+        job_id = rec["jobs"]["draft"]["id"]
+        # D-H3: optimistic-lock baseline captured at generation start; a manual
+        # save-plan during generation bumps version/digest and must win.
+        base_version = rec.get("version")
+        base_digest = rec.get("plan_digest")
+        old_attrs = copy.deepcopy(rec["attributes"])
+        old_plan = copy.deepcopy(rec["plan"])
+
+        th = next((t for t in rec["threads"] if t["id"] == thread_id), None)
+        prior_turns = []
+        if th:
+            for m in th["messages"][-8:]:
+                if m["content"]:
+                    prior_turns.append(f"{'用户' if m['role'] == 'user' else 'AI'}：{m['content'][:400]}")
+
+        def _progress(text: str):
+            chat_threads.push_step(ctx, wid, thread_id, msg_id, text)
+
+        new_attrs, new_plan, reply_text = _plan_candidate(
+            ctx, rec, instruction, schedule=True, bump_evo_hits=True,
+            prior_turns=prior_turns, progress=_progress,
+        )
 
         with record_lock(path):
             fresh, _ = load_record(ctx, wid)
             if fresh["jobs"]["draft"].get("id") != job_id:
+                # D-M1: superseded generation — close the thread turn instead
+                # of returning with a permanently-running message.
+                chat_threads.finish_turn(ctx, wid, thread_id, msg_id, "本次规划生成已被更新的任务取代，未覆盖当前档案。", failed=True)
+                return
+            if base_version is not None and fresh.get("version") != base_version:
+                # D-H3: user edited concurrently — preserve their edit, mark
+                # the draft job idle and leave a thread trace.
+                fresh["jobs"]["draft"] = {"id": job_id, "status": "idle", "detail": "生成期间档案已手动变更，已保留手动版本", "at": schema.now_iso()}
+                fresh["history"].append({"at": schema.now_iso(), "action": "ai-draft-skipped", "version": fresh["version"], "note": "生成期间用户已手动编辑，AI 草稿未覆盖"})
+                save_record(path, fresh)
+                chat_threads.finish_turn(ctx, wid, thread_id, msg_id, "生成期间你已手动修改规划，已保留你的版本，本次 AI 草稿未覆盖。", failed=True)
+                drain_pending_queue(ctx, wid)
                 return
             fresh["attributes"] = new_attrs
             fresh["plan"] = new_plan
@@ -620,15 +832,19 @@ def _run_ai_draft(ctx, wid: str, instruction: str, thread_id: str = "", msg_id: 
         changes = chat_threads.diff_plan(old_attrs, old_plan, new_attrs, new_plan)
         chat_threads.push_step(ctx, wid, thread_id, msg_id, f"已生成 V{fresh['version']} 修订方案（共 {len(changes)} 项变更）", status="done")
         chat_threads.finish_turn(ctx, wid, thread_id, msg_id, reply_text, changes=changes)
+        drain_pending_queue(ctx, wid)  # D-H1: task finished -> drain queue
     except Exception as exc:
         err_msg = str(exc)[:300]
         with record_lock(path):
             if path.is_file():
                 fresh, _ = load_record(ctx, wid)
-                fresh["jobs"]["draft"]["status"] = "failed"
-                fresh["jobs"]["draft"]["detail"] = err_msg
-                save_record(path, fresh)
+                # D-M1: only mark failed if this generation is still current.
+                if fresh["jobs"]["draft"].get("id") == job_id:
+                    fresh["jobs"]["draft"]["status"] = "failed"
+                    fresh["jobs"]["draft"]["detail"] = err_msg
+                    save_record(path, fresh)
         chat_threads.finish_turn(ctx, wid, thread_id, msg_id, f"规划修订未能完成：{err_msg}", failed=True)
+        drain_pending_queue(ctx, wid)
 
 
 def start_draft_job(
@@ -721,6 +937,7 @@ def _run_concept_generation(
     note: str = "",
     thread_id: str = "",
     msg_id: str = "",
+    prompt_override: str = "",
 ):
     path = wallpaper_file(ctx, wid)
     cfg = image_config(ctx)
@@ -730,6 +947,7 @@ def _run_concept_generation(
             rec["jobs"]["concept"] = {"id": uuid4().hex, "status": "idle", "detail": cfg["reason"], "at": schema.now_iso()}
             save_record(path, rec)
         chat_threads.finish_turn(ctx, wid, thread_id, msg_id, f"生图服务暂未启用：{cfg['reason']}（可使用手动上传概念图继续）。", failed=bool(note))
+        drain_pending_queue(ctx, wid)
         return
 
     produced_images: list[str] = []
@@ -738,6 +956,9 @@ def _run_concept_generation(
         with record_lock(path):
             rec, _ = load_record(ctx, wid)
             if rec["stage"] != "concept" or rec["plan_digest"] != plan_digest:
+                # D-M1: generation superseded — close turn, release busy.
+                chat_threads.finish_turn(ctx, wid, thread_id, msg_id, "规划已变更，本次概念图生成已取消，未覆盖当前版本。", failed=True)
+                drain_pending_queue(ctx, wid)
                 return
             job_id = uuid4().hex
             rec["jobs"]["concept"] = {"id": job_id, "status": "running", "role": role, "detail": f"正在生成{role}…", "at": schema.now_iso()}
@@ -766,20 +987,30 @@ def _run_concept_generation(
                         if fp.is_file() and fp not in ref_files:
                             ref_files.append(fp)
 
-            evo_ctx = evolution.select_context(ctx, rec, "concept", user_note=note, bump_hits=True)
-            anchor_hint = ""
-            if role == "动作图" and ref_files:
-                anchor_hint = "第一张参考图是刚定稿的本版主概念图，请严格保持它的主体圆角/造型、材质、机位与背景环境粒子完全一致，仅表现动作触发瞬间的状态。\n"
-            elif note and ref_files:
-                anchor_hint = "第一张参考图是上一版概念底图，请在此基础上按下方调整要求修改。\n"
-            prompt = (
-                f"制作原创手机动态壁纸的竖屏{role}（比例 9:19.5，纯净画面不带手机边框与系统时钟文字，方便工作台叠加实时时钟/图标层预览）。\n"
-                + anchor_hint
-                + render_brief(rec, "concept")
-                + "\n"
-                + evo_ctx["prompt_block"]
-                + (f"\n\n画面调整要求：{note}" if note else "")
-            )
+            if prompt_override:
+                # Explicit prompt (agent tool path): the main model already
+                # composed the full image prompt. Use it verbatim with only
+                # a fixed, role-independent format prefix — no render_brief,
+                # no evo prompt_block, no note splicing.
+                prompt = (
+                    f"制作原创手机动态壁纸的竖屏{role}（比例 9:19.5，纯净画面不带手机边框与系统时钟文字，方便工作台叠加实时时钟/图标层预览）。\n"
+                    + prompt_override
+                )
+            else:
+                evo_ctx = evolution.select_context(ctx, rec, "concept", user_note=note, bump_hits=True)
+                anchor_hint = ""
+                if role == "动作图" and ref_files:
+                    anchor_hint = "第一张参考图是刚定稿的本版主概念图，请严格保持它的主体圆角/造型、材质、机位与背景环境粒子完全一致，仅表现动作触发瞬间的状态。\n"
+                elif note and ref_files:
+                    anchor_hint = "第一张参考图是上一版概念底图，请在此基础上按下方调整要求修改。\n"
+                prompt = (
+                    f"制作原创手机动态壁纸的竖屏{role}（比例 9:19.5，纯净画面不带手机边框与系统时钟文字，方便工作台叠加实时时钟/图标层预览）。\n"
+                    + anchor_hint
+                    + render_brief(rec, "concept")
+                    + "\n"
+                    + evo_ctx["prompt_block"]
+                    + (f"\n\n画面调整要求：{note}" if note else "")
+                )
             if cfg.get("provider") == "codex":
                 skill_text, _ = concept_codex.instructions(ctx)
                 b64, session = concept_codex.generate(
@@ -792,6 +1023,8 @@ def _run_concept_generation(
             with record_lock(path):
                 fresh, _ = load_record(ctx, wid)
                 if fresh["plan_digest"] != plan_digest or fresh["stage"] != "concept" or fresh["jobs"]["concept"].get("id") != job_id:
+                    # D-M1: superseded mid-generation — close turn, release busy.
+                    chat_threads.finish_turn(ctx, wid, thread_id, msg_id, "本次概念图生成已被更新任务取代，未覆盖当前版本。", failed=True)
                     return
                 asset_rel = save_uploaded_image(ctx, wid, b64)
                 fresh["concepts"] = [c for c in fresh["concepts"] if not (c["role"] == role and c["plan_digest"] == plan_digest)]
@@ -820,9 +1053,13 @@ def _run_concept_generation(
             err_msg = str(exc)[:320]
             with record_lock(path):
                 fresh, _ = load_record(ctx, wid)
-                fresh["jobs"]["concept"] = {"id": job_id, "status": "failed", "role": role, "detail": err_msg, "at": schema.now_iso()}
-                save_record(path, fresh)
+                # D-M1: failure path must also verify generation — never
+                # clobber a newer generation's job status.
+                if fresh["jobs"]["concept"].get("id") == job_id:
+                    fresh["jobs"]["concept"] = {"id": job_id, "status": "failed", "role": role, "detail": err_msg, "at": schema.now_iso()}
+                    save_record(path, fresh)
             chat_threads.finish_turn(ctx, wid, thread_id, msg_id, f"{role}绘制中断：{err_msg}", failed=True)
+            drain_pending_queue(ctx, wid)
             return
 
     summary_reply = (
@@ -831,9 +1068,10 @@ def _run_concept_generation(
         else f"已根据确认规划生成 {', '.join(roles)}，可在上方开启模拟时钟与图标叠加核对遮挡关系。"
     )
     chat_threads.finish_turn(ctx, wid, thread_id, msg_id, summary_reply, changes=produced_changes, images=produced_images)
+    drain_pending_queue(ctx, wid)  # D-H1
 
 
-def create_from_idea(ctx, idea: str, explicit_id: str = "", trend_row: dict | None = None) -> dict:
+def create_from_idea(ctx, idea: str, explicit_id: str = "", trend_row: dict | None = None, start_draft: bool = True) -> dict:
     idea = schema.clean_str(idea, 4000)
     if not idea and not trend_row:
         raise PipelineError("请输入一句话灵感或从热点选择。")
@@ -910,7 +1148,8 @@ def create_from_idea(ctx, idea: str, explicit_id: str = "", trend_row: dict | No
             save_record(path, rec)
         for u in urls:
             reference_frames.schedule(ctx, wid, u)
-        start_draft_job(ctx, wid, clean_idea, user_text=clean_idea, default_title="初始自动规划")
+        if start_draft:
+            start_draft_job(ctx, wid, clean_idea, user_text=clean_idea, default_title="初始自动规划")
     return build_view(ctx, wid)
 
 
@@ -1028,6 +1267,9 @@ def build_summary(ctx, wid: str) -> dict:
         "jobs": rec["jobs"],
         "thread_count": len(rec["threads"]),
         "thread_running": any(t["status"] == "running" for t in rec["threads"]),
+        "workspace_id": current_workspace(ctx)["workspace_id"],
+        "pending_count": len(derive_pending_interactions(ctx, wid, rec, None)),
+        "queue_count": len(rec.get("pending_queue") or []),
         "updated": rec["updated"],
     }
 
@@ -1046,6 +1288,11 @@ def build_view(ctx, wid: str) -> dict:
         "token": tok,
         "record": rec,
         "checks_detail": checks,
+        "pending_interactions": derive_pending_interactions(ctx, wid, rec, checks),
+        "interaction_drafts": rec.get("interaction_drafts") or {},
+        "job_history": build_job_history(rec),
+        "context_usage": context_usage(rec),
+        "workspace": current_workspace(ctx),
         "reference_frames": ref_frames,
         "marketing_files": _marketing_files(ctx, wid),
         "taxonomy": schema.taxonomy_payload(),
@@ -1137,63 +1384,546 @@ def _run_ai_tagging(ctx, wid: str, instruction: str, thread_id: str, msg_id: str
     try:
         rec, _ = load_record(ctx, wid)
         old_cat = copy.deepcopy(rec["catalog"])
-        provider = trends.read(ctx, "settings", trends.DEFAULT)["ai"]
-        if ctx.demo or provider == "off":
-            chat_threads.push_step(ctx, wid, thread_id, msg_id, "结合当前实测结果与指令调整标签与适配说明…")
-            new_cat, reply_text = chat_threads.demo_revise_catalog(rec, instruction)
-        else:
-            chat_threads.push_step(ctx, wid, thread_id, msg_id, f"调用 {provider} 优化多维标签与画面比例说明…")
-            reply_schema = {
-                "type": "object",
-                "properties": {
-                    "reply_summary": {"type": "string"},
-                    "enabled_aspects": {"type": "array", "items": {"type": "string", "enum": list(schema.ASPECT_IDS)}},
-                    "aspect_note": {"type": "string"},
-                    "style_tags": {"type": "array", "items": {"type": "string"}},
-                    "subject_tags": {"type": "array", "items": {"type": "string"}},
-                    "feature_tags": {"type": "array", "items": {"type": "string"}},
-                    "mood_tags": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["reply_summary", "enabled_aspects", "aspect_note", "style_tags", "subject_tags", "feature_tags", "mood_tags"],
-                "additionalProperties": False,
-            }
-            prompt = (
-                "请根据创作者指令优化这款动态壁纸的适配画面比例与多维标签（中文）。\n"
-                f"当前壁纸：{json.dumps({'attributes': rec['attributes'], 'plan': rec['plan'], 'catalog': rec['catalog']}, ensure_ascii=False)}\n"
-                f"创作者指令：{instruction}"
-            )
-            res = trends.structured_reply(prompt, reply_schema, provider)
-            sha = rec["delivery"].get("sha", "")
-            checks = {m: delivery_checks.report(ctx, sha, m) for m in ("simulator", "device")} if sha else {}
-            new_cat = schema.normalize_catalog(
-                {
-                    "confirmed": rec["catalog"].get("confirmed", False),
-                    "supported_aspects": [{"id": aid, "enabled": aid in res["enabled_aspects"]} for aid in schema.ASPECT_IDS],
-                    "aspect_note": res["aspect_note"],
-                    "tags": {
-                        "style": res["style_tags"],
-                        "subject": res["subject_tags"],
-                        "features": res["feature_tags"],
-                        "mood": res["mood_tags"],
-                    },
-                    "archived_paths": rec["catalog"].get("archived_paths", []),
-                },
-                rec["attributes"],
-                rec["plan"],
-                rec["delivery"],
-                checks,
-            )
-            reply_text = res["reply_summary"]
+
+        def _progress(text: str):
+            chat_threads.push_step(ctx, wid, thread_id, msg_id, text)
+
+        new_cat, reply_text = _catalog_candidate(ctx, rec, instruction, bump_evo_hits=True, progress=_progress)
 
         with record_lock(path):
             fresh, _ = load_record(ctx, wid)
+            # D-H3: tagging worker must not clobber a concurrent manual edit.
+            if fresh.get("version") != rec.get("version"):
+                chat_threads.finish_turn(ctx, wid, thread_id, msg_id, "标签生成期间档案已手动变更，已保留手动版本，本次标签草稿未覆盖。", failed=True)
+                return
             fresh["catalog"] = schema.normalize_catalog(new_cat, fresh["attributes"], fresh["plan"], fresh["delivery"])
             save_record(path, fresh)
         changes = chat_threads.diff_catalog(old_cat, fresh["catalog"])
         chat_threads.push_step(ctx, wid, thread_id, msg_id, f"标签与适配比例已更新（共 {len(changes)} 项调整）", status="done")
         chat_threads.finish_turn(ctx, wid, thread_id, msg_id, reply_text, changes=changes)
+        drain_pending_queue(ctx, wid)
     except Exception as exc:
         chat_threads.finish_turn(ctx, wid, thread_id, msg_id, f"标签调整失败：{str(exc)[:260]}", failed=True)
+        drain_pending_queue(ctx, wid)
+
+
+_INTENT_FALLBACK = {
+    "mode": "explore",
+    "reply": "我先陪你把方向聊清楚。想做哪种壁纸时告诉我，我直接立项。",
+    "idea": "",
+}
+
+
+def _fallback_exploration_reply() -> dict:
+    return dict(_INTENT_FALLBACK)
+
+
+def _classify_exploration_with_model(ctx, history: list[dict], message: str, provider: str) -> dict:
+    """Model-backed intent routing for workless conversations."""
+    history_text = "\n".join(
+        f"{'用户' if m.get('role') == 'user' else '助手'}：{str(m.get('content', ''))[:600]}"
+        for m in (history or [])[-10:] if m.get("content")
+    )
+    prompt = (
+        "你是 WorldWallpaper 壁纸工作台的对话路由。用结构化结果判断当前用户消息是否已经表达了明确的制作意图。\n"
+        "规则：\n"
+        "- mode=create：用户明确要求生成/制作/绘制一张壁纸（或等价自然语言，如「生成一只猫」），且不是在讨论、对比或假设。此时 idea 写成可直接立项的一句话创作意图。\n"
+        "- mode=explore：用户在探索、比较方向、提问、试探或表达条件句（如「如果做猫会怎样」）。此时用一两句中文简要回应并给出方向，不要承诺已立项。\n"
+        "你自己判断：拿不准就按 explore 继续聊。mode=create 时后端直接建档。\n"
+        f"\n最近对话：\n{history_text or '（无）'}"
+        f"\n当前用户消息：{message}"
+    )
+    reply_schema = {
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": ["explore", "create"]},
+            "reply": {"type": "string"},
+            "idea": {"type": "string"},
+        },
+        "required": ["mode", "reply", "idea"],
+        "additionalProperties": False,
+    }
+    try:
+        result = trends.structured_reply(prompt, reply_schema, provider)
+    except Exception:
+        return _fallback_exploration_reply()
+    mode = result.get("mode") if isinstance(result, dict) else "explore"
+    if mode not in ("explore", "create"):
+        return _fallback_exploration_reply()
+    return {
+        "mode": mode,
+        "reply": schema.clean_str(str(result.get("reply", "")), 2000) or _INTENT_FALLBACK["reply"],
+        "idea": schema.clean_str(str(result.get("idea", "")), 2000) if mode == "create" else "",
+    }
+
+
+def _save_conversation_message(ctx, cid: str, content: str, work_id: str = "", skill_refs=None, attachments=None, workspace_id: str = "", work_refs=None) -> dict:
+    path = _conversation_file(ctx, cid)
+    with record_lock(path):
+        conv = load_conversation(ctx, cid)
+        _validate_workspace_id(ctx, workspace_id or conv.get("workspace_id", ""))
+        conv["messages"].append({
+            "id": "cmsg_" + uuid4().hex[:8], "role": "user", "content": schema.clean_str(content, 8000),
+            "work_id": schema.clean_str(work_id, 96),
+            "skill_refs": list(skill_refs or []), "attachments": schema.normalize_attachments(attachments or []),
+            "at": schema.now_iso(),
+        })
+        if work_id:
+            conv["current_work_id"] = work_id
+            conv["active_work_id"] = work_id
+            refs = list(conv.get("referenced_work_ids") or [])
+            for r in work_refs or []:
+                r = schema.clean_str(r, 96)
+                if r and r != work_id and r not in refs:
+                    refs.append(r)
+            conv["referenced_work_ids"] = refs[:12]
+        if not conv.get("title") or conv.get("title") == "新对话":
+            conv["title"] = chat_threads.derive_thread_title(content, "planning") if content else "新对话"
+        conv["draft"] = ""
+        conv["unread"] = False
+        return save_conversation(ctx, conv)
+
+
+def _conversation_file(ctx, conversation_id: str) -> Path:
+    cid = schema.clean_str(conversation_id, 120)
+    if not re.fullmatch(r"conv_[a-z0-9_-]+", cid):
+        raise PipelineError("对话编号无效。")
+    path = (ctx.data / "conversations" / f"{cid}.json").resolve()
+    if not path.is_relative_to((ctx.data / "conversations").resolve()):
+        raise PipelineError("对话路径越界。")
+    return path
+
+
+def _normalize_conversation(raw: dict, *, default_workspace_id: str = "") -> dict:
+    cid = schema.clean_str(raw.get("id", ""), 120)
+    messages = []
+    for m in (raw.get("messages") or [])[-120:] if isinstance(raw.get("messages"), list) else []:
+        if not isinstance(m, dict) or not m.get("content"):
+            continue
+        messages.append({
+            "id": schema.clean_str(m.get("id", ""), 80) or f"cmsg_{len(messages) + 1}",
+            "role": "user" if m.get("role") == "user" else "assistant",
+            "content": schema.clean_str(m.get("content", ""), 8000),
+            "work_id": schema.clean_str(m.get("work_id", ""), 96),
+            "skill_refs": [schema.clean_str(x, 300) for x in (m.get("skill_refs") or []) if isinstance(x, str) and x.strip()][:8],
+            "attachments": schema.normalize_attachments(m.get("attachments")),
+            "at": schema.clean_str(m.get("at") or schema.now_iso(), 64),
+            # Choice card: preserve the gateway-sanitized payload exactly
+            # (already validated in agent_gateway._sanitize_question_request);
+            # schema normalization must not drop it or refresh recovery loses
+            # the unanswered card.
+            **({"question_request": m["question_request"]} if isinstance(m.get("question_request"), dict) else {}),
+        })
+    return {
+        "id": cid,
+        "workspace_id": schema.clean_str(raw.get("workspace_id", ""), 120) or default_workspace_id,
+        "title": schema.clean_str(raw.get("title", ""), 120) or "新对话",
+        # Current-work pointer only (the wallpaper currently open in the UI — a
+        # navigation hint, not a session binding). Ownership of the
+        # conversation is workspace_id; this just names the wallpaper being driven now.
+        "active_work_id": schema.clean_str(raw.get("active_work_id", ""), 96),
+        "current_work_id": schema.clean_str(raw.get("current_work_id", "") or raw.get("active_work_id", ""), 96),
+        "referenced_work_ids": [schema.clean_str(x, 96) for x in (raw.get("referenced_work_ids") or []) if isinstance(x, str) and x.strip()][:12],
+        "pinned": bool(raw.get("pinned", False)),
+        "archived": bool(raw.get("archived", False)),
+        "unread": bool(raw.get("unread", False)),
+        "draft": schema.clean_str(raw.get("draft", ""), 6000),
+        "created_at": schema.clean_str(raw.get("created_at") or schema.now_iso(), 64),
+        "updated_at": schema.clean_str(raw.get("updated_at") or schema.now_iso(), 64),
+        "messages": messages,
+    }
+
+
+def save_conversation(ctx, conv: dict) -> dict:
+    expected_ws = current_workspace(ctx)["workspace_id"]
+    normalized = _normalize_conversation(conv, default_workspace_id=expected_ws)
+    if not normalized.get("workspace_id"):
+        raise PipelineError("对话必须归属一个工作区（workspace_id 缺失）。")
+    if normalized["workspace_id"] != expected_ws:
+        # M18 self-heal for legacy path-derived ids: rebind to the persisted
+        # workspace id instead of 409-ing away the whole conversation.
+        normalized["workspace_id"] = expected_ws
+    # Keep legacy readers in sync: active_work_id mirrors the current-pointer field.
+    normalized["active_work_id"] = normalized.get("current_work_id", normalized["active_work_id"])
+    normalized["updated_at"] = schema.now_iso()
+    atomic_write(_conversation_file(ctx, normalized["id"]), (json.dumps(normalized, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+    return normalized
+
+
+def load_conversation(ctx, conversation_id: str) -> dict:
+    path = _conversation_file(ctx, conversation_id)
+    if not path.is_file():
+        raise PipelineError("对话不存在。", 404)
+    try:
+        conv = _normalize_conversation(
+            json.loads(path.read_bytes().decode("utf-8-sig")),
+            default_workspace_id=current_workspace(ctx)["workspace_id"],
+        )
+    except (ValueError, TypeError) as exc:
+        raise PipelineError(f"对话格式错误：{exc}") from exc
+    # M18: heal pre-layering / moved-directory files on read — rebind a stale
+    # path-derived workspace_id to the persisted id (logged via history of
+    # the meta file; conversation data itself is never wiped).
+    expected_ws = current_workspace(ctx)["workspace_id"]
+    conv["workspace_id"] = expected_ws
+    if "current_work_id" not in conv or not conv.get("current_work_id"):
+        conv["current_work_id"] = conv.get("active_work_id", "")
+    return conv
+
+
+def list_conversations(ctx) -> dict:
+    base = ctx.data / "conversations"
+    items: list[dict] = []
+    pending_by_work: dict[str, int] = {}
+    if (ctx.data / "wallpapers").is_dir():
+        for f in sorted((ctx.data / "wallpapers").glob("*.json")):
+            try:
+                rec, _ = load_record(ctx, f.stem)
+                count = len(derive_pending_interactions(ctx, f.stem, rec, None))
+                if count:
+                    pending_by_work[f.stem] = count
+            except PipelineError:
+                continue
+    if base.is_dir():
+        for f in sorted(base.glob("conv_*.json")):
+            try:
+                conv = load_conversation(ctx, f.stem)
+                active = conv.get("current_work_id") or conv.get("active_work_id", "")
+                items.append({**conv, "workspace_id": current_workspace(ctx)["workspace_id"], "pending_count": pending_by_work.get(active, 0) if active else 0})
+            except PipelineError:
+                continue
+    items.sort(key=lambda x: (bool(x.get("archived")), not bool(x.get("pinned")), -_ts(x.get("updated_at", ""))))
+    return {"items": items, "pending_by_work": pending_by_work, "workspace": current_workspace(ctx)}
+
+
+def create_conversation(ctx, title: str = "", active_work_id: str = "", current_work_id: str = "", workspace_id: str = "") -> dict:
+    resolved_ws = _validate_workspace_id(ctx, workspace_id)
+    pointer = schema.clean_str(current_work_id or active_work_id, 96)
+    conv = {
+        "id": "conv_" + uuid4().hex[:12],
+        "workspace_id": resolved_ws,
+        "title": schema.clean_str(title, 120) or "新对话",
+        "active_work_id": pointer,
+        "current_work_id": pointer,
+        "referenced_work_ids": [],
+        "pinned": False,
+        "archived": False,
+        "unread": False,
+        "draft": "",
+        "created_at": schema.now_iso(),
+        "updated_at": schema.now_iso(),
+        "messages": [],
+    }
+    return save_conversation(ctx, conv)
+
+
+def ensure_conversation_for_work(ctx, wid: str) -> dict:
+    """Return the workspace conversation currently driving ``wid`` (creates one if none)."""
+    listing = list_conversations(ctx)["items"]
+    for conv in listing:
+        if (conv.get("current_work_id") or conv.get("active_work_id")) == wid and not conv.get("archived"):
+            return conv
+    return create_conversation(ctx, current_work_id=wid)
+
+
+def available_skills(ctx) -> list[dict]:
+    from . import skills as skills_mod
+    provider = trends.read(ctx, "settings", trends.DEFAULT).get("ai", "codex")
+    items: list[dict] = []
+    try:
+        entries = skills_mod.get(ctx, "list", {})
+    except Exception:
+        entries = []
+    if isinstance(entries, dict):
+        entries = entries.get("items", [])
+    for item in entries or []:
+        scope = item.get("scope", "project")
+        available = True
+        if provider == "off":
+            available = False
+            reason = "当前 AI provider 已关闭"
+        elif provider == "ollama" and scope not in ("project", "agents", "codex", "system"):
+            reason = ""
+        else:
+            reason = ""
+        items.append({
+            "id": item.get("id", ""),
+            "name": item.get("name", item.get("id", "")),
+            "scope": scope,
+            "description": item.get("description", ""),
+            "revision": item.get("revision", ""),
+            "available": available,
+            "reason": reason,
+            "editable": scope == "project",
+        })
+    return items
+
+
+def validate_skill_refs(ctx, skill_refs) -> list[str]:
+    refs = [schema.clean_str(x, 300) for x in (skill_refs or []) if isinstance(x, str) and x.strip()][:8]
+    if not refs:
+        return []
+    catalog = {item["id"]: item for item in available_skills(ctx)}
+    for ref in refs:
+        item = catalog.get(ref)
+        if not item:
+            raise PipelineError(f"技能「{ref}」不可用或未启用。")
+        if not item.get("available", True):
+            raise PipelineError(f"技能「{item.get('name', ref)}」当前不可用：{item.get('reason') or 'provider 不匹配'}。")
+    return refs
+
+
+def skill_snapshot(ctx, skill_refs: list[str], *, budget: int = 6000) -> str:
+    # D-H2: snapshot travels inside the user message (start_turn caps it at
+    # 8000 chars), so the whole snapshot is budget-truncated with an explicit
+    # note — never let a long skill blow clean_str and lose the message after
+    # stage mutation. Callers validate before mutating stage/state.
+    if not skill_refs:
+        return ""
+    from . import skills as skills_mod
+    catalog = {item["id"]: item for item in available_skills(ctx)}
+    blocks: list[str] = []
+    for ref in skill_refs:
+        path_text = catalog.get(ref, {}).get("id", ref)
+        try:
+            detail = skills_mod.get(ctx, "one", {"id": ref})
+            body = detail.get("body", "")
+        except Exception as exc:
+            raise PipelineError(f"技能「{ref}」读取失败：{exc}") from exc
+        name = detail.get("name", path_text)
+        blocks.append(f"## 技能快照：{name}（{ref}，下一条消息起生效）\n{body}")
+    text = "\n\n".join(blocks)
+    if len(text) > budget:
+        text = text[:budget] + "\n…（技能快照已截断，仅保留前段；全文可用 load_skill 按需加载）"
+    return text
+
+
+def context_usage(rec: dict) -> dict:
+    # M10: archived threads (incl. pre-compact history) are excluded so
+    # /compact (which archives old threads) actually lowers usage.
+    chars = 0
+    for th in rec.get("threads") or []:
+        if th.get("archived"):
+            continue
+        for m in th.get("messages") or []:
+            chars += len(m.get("content") or "")
+            for s in m.get("steps") or []:
+                chars += len(s.get("text") or "")
+    limit = schema.CONTEXT_CHAR_LIMIT
+    ratio = chars / limit if limit else 0
+    return {"used_chars": chars, "limit_chars": limit, "ratio": round(ratio, 4), "near_limit": ratio >= 0.8, "over_limit": ratio >= 1.0}
+
+
+def derive_pending_interactions(ctx, wid: str, rec: dict, checks: dict | None) -> list[dict]:
+    checks = checks or {}
+    stage = rec.get("stage", "planning")
+    version = int(rec.get("version", 1))
+    jobs = rec.get("jobs") or {}
+    sha = (rec.get("delivery") or {}).get("sha", "")
+    if sha and (not checks or checks == {}):
+        checks = {m: delivery_checks.report(ctx, sha, m) for m in ("simulator", "device")}
+    out: list[dict] = []
+    def add(kind, title, endpoint, options, payload=None, risk=False):
+        iid = f"{wid}:{kind}:v{version}:{stage}"
+        out.append({
+            "interactionId": iid,
+            "kind": kind,
+            "work_id": wid,
+            "version": version,
+            "stage": stage,
+            "digest": rec.get("plan_digest", ""),
+            "title": title,
+            "endpoint": endpoint,
+            "options": options,
+            "payload": payload or {},
+            "risk": risk,
+            "draft": (rec.get("interaction_drafts") or {}).get(iid, {}),
+            "queue_blocked": bool(rec.get("pending_queue")),
+        })
+    if stage == "planning" and jobs.get("draft", {}).get("status") != "running":
+        add("approve-plan", "确认文字规划与参考", "pipeline/approve-plan", [
+            {"id": "approve", "label": "确认规划并生成概念图", "kind": "approve"},
+            {"id": "revise", "label": "修改规划（附言先出新版）", "kind": "revise"},
+            {"id": "reopen", "label": "退回讨论（不建档）", "kind": "reopen"},
+        ], {"title": rec["plan"].get("title", ""), "subtitle": rec["plan"].get("subtitle", "")})
+    if stage == "concept" and jobs.get("concept", {}).get("status") != "running":
+        has_main = any(c.get("role") == "概念图" and c.get("plan_digest") == rec.get("plan_digest") for c in rec.get("concepts") or [])
+        if has_main:
+            add("approve-concept", "确认概念图", "pipeline/approve-concept", [
+                {"id": "approve", "label": "确认画面并开始实施", "kind": "approve"},
+                {"id": "revise", "label": "重绘（附备注，先出新版再确认）", "kind": "revise"},
+                {"id": "upload", "label": "上传本地图", "kind": "upload"},
+            ], {"concepts": [c.get("title", c.get("role", "")) for c in rec.get("concepts") or [] if c.get("plan_digest") == rec.get("plan_digest")]})
+    if stage == "implementation":
+        sim = checks.get("simulator") or {}
+        dev = checks.get("device") or {}
+        failed = sim.get("status") == "failed" or dev.get("status") == "failed"
+        verified = bool((rec.get("delivery") or {}).get("verified"))
+        if failed and verified and jobs.get("build", {}).get("status") != "running":
+            add("manual-override", "验签/测试未通过，是否人工放行？", "pipeline/manual-override", [
+                {"id": "pass", "label": "人工放行并进入定稿（高风险）", "kind": "approve"},
+                {"id": "return", "label": "退回实施返修", "kind": "reopen"},
+            ], {"simulator": sim.get("status", ""), "device": dev.get("status", "")}, risk=True)
+    if stage == "tagging":
+        add("confirm-catalog", "核对标签与比例并入库", "pipeline/confirm-catalog", [
+            {"id": "confirm", "label": "核对定稿信息并入库", "kind": "approve"},
+            {"id": "reopen-implementation", "label": "继续修改成品（退回实施）", "kind": "reopen"},
+            {"id": "stay", "label": "暂存（留在定稿阶段）", "kind": "info"},
+        ], {"tags": rec.get("catalog", {}).get("tags", {}), "supported_aspects": [a.get("id") for a in rec.get("catalog", {}).get("supported_aspects", []) if a.get("enabled")]})
+    # L2: structured preference proposals enter the SAME gate-card queue.
+    # No stage whitelist — a proposal may be raised in planning/tagging/etc.;
+    # exactly one card per pending proposal (oldest first). No "revise":
+    # rejection sends the model back to re-propose in chat (free-text
+    # patches would break the structured-proposal invariant).
+    for prop in rec.get("pending_preferences_proposals") or []:
+        if prop.get("status") != "pending":
+            continue
+        add("proposal-approval", "确认偏好调整提议", "pipeline/resolve-interaction", [
+            {"id": "approve", "label": "确认并应用提议", "kind": "approve"},
+            {"id": "reject", "label": "拒绝提议", "kind": "reject"},
+        ], {"proposal_id": prop.get("proposal_id", ""), "diff": prop.get("diff", []), "base_version": prop.get("base_version", version)})
+    return out
+
+
+def build_job_history(rec: dict) -> list[dict]:
+    rows: list[dict] = []
+    job_labels = {"draft": "AI 规划", "concept": "概念图生成", "build": "编码实施与打包"}
+    for key in ("draft", "concept", "build"):
+        job = (rec.get("jobs") or {}).get(key) or {}
+        if not job.get("id") and not job.get("status"):
+            continue
+        status = job.get("status", "idle")
+        state = "running" if status == "running" else "failed" if status == "failed" else "complete" if status in ("complete", "delivered") else "queued"
+        rows.append({"id": f"job:{key}:{job.get('id', '')}", "kind": key, "label": job_labels[key], "status": state, "detail": job.get("detail", ""), "at": job.get("at", ""), "thread_id": job.get("thread_id", "")})
+    for h in (rec.get("history") or [])[-20:]:
+        rows.append({"id": f"history:{h.get('at', '')}:{h.get('action', '')}", "kind": "history", "label": h.get("action", "记录"), "status": "complete", "detail": h.get("note", ""), "at": h.get("at", ""), "version": h.get("version")})
+    for item in rec.get("pending_queue") or []:
+        rows.append({"id": f"queue:{item.get('id', '')}", "kind": "queue", "label": "排队消息", "status": "queued", "detail": (item.get("message") or "")[:120], "at": item.get("at", "")})
+    return rows
+
+
+def _assert_no_unhandled_queue(rec: dict):
+    if rec.get("pending_queue"):
+        raise Conflict("存在未处理的排队意见，请先处理或撤回排队消息后再确认。")
+
+
+def _drop_legacy_proposal_draft(rec: dict, proposal_id: str):
+    """L2 cleanup: pre-L2 proposals lived in interaction_drafts under
+    ``proposal:<id>`` with the patches crammed into a 2000-char note.
+    Deleting the orphan key keeps old data compatible (cleanup only)."""
+    drafts = rec.get("interaction_drafts") or {}
+    drafts.pop(f"proposal:{proposal_id}", None)
+    rec["interaction_drafts"] = drafts
+
+
+def _interaction_for(rec: dict, interaction_id: str, ctx=None, wid: str = "") -> dict:
+    for item in derive_pending_interactions(ctx, wid or rec.get("id", ""), rec, None) if ctx else []:
+        if item["interactionId"] == interaction_id:
+            return item
+    raise PipelineError("待确认卡已失效，请刷新后重试。", 409)
+
+
+def drain_pending_queue(ctx, wid: str, *, preferred_thread_id: str = ""):
+    # M11: peek-then-pop. The head item is dispatch-executed first and only
+    # removed from the queue after the dispatch succeeds; on failure it stays
+    # queued (no lost opinion). skill_refs/attachments are injected like the
+    # chat route (pipeline chat branches): skill_snapshot prefix + start_turn
+    # attachment persistence, instead of being silently dropped.
+    path = wallpaper_file(ctx, wid)
+    with record_lock(path):
+        rec, _ = load_record(ctx, wid)
+        if not rec.get("pending_queue"):
+            return
+        if rec.get("jobs", {}).get("draft", {}).get("status") == "running" or rec.get("jobs", {}).get("concept", {}).get("status") == "running" or rec.get("jobs", {}).get("build", {}).get("status") == "running" or any(t.get("status") == "running" for t in rec.get("threads") or []):
+            return
+        item = copy.deepcopy(rec["pending_queue"][0])
+        item_id = item.get("id", "")
+        message = item.get("message", "")
+        skill_refs = item.get("skill_refs") or []
+        attachments = item.get("attachments") or []
+        thread_id = preferred_thread_id or ""
+        rec2, _ = load_record(ctx, wid)
+        scope = rec2["stage"] if rec2["stage"] != "archived" else "tagging"
+        routing = _detect_chat_routing(message, scope, rec2["stage"], False)
+        eff_scope = routing["scope"]
+        # Dispatch is performed OUTSIDE further queue mutation; pop only after.
+        # Snapshot prefix mirrors chat route skill handling (concept/tagging
+        # keep the note in steps instead of mutating the stored message).
+        try:
+            skill_prefix = skill_snapshot(ctx, skill_refs) if skill_refs else ""
+        except PipelineError:
+            skill_prefix = ""
+        dispatched = True
+        if eff_scope == "planning":
+            rec2["stage"] = "planning"
+            save_record(path, rec2)
+            try:
+                start_draft_job(ctx, wid, (skill_prefix + "\n\n" + message) if skill_prefix else message, thread_id=thread_id, user_text=message, is_feedback=True)
+                # persist attachments/refs on the created user turn (chat parity)
+                with record_lock(path):
+                    fresh_q, _ = load_record(ctx, wid)
+                    for th in fresh_q.get("threads") or []:
+                        for m in reversed(th.get("messages") or []):
+                            if m.get("role") == "user" and m.get("content") == message:
+                                m["skill_refs"] = skill_refs
+                                m["attachments"] = attachments
+                                break
+                        else:
+                            continue
+                        break
+                    save_record(path, fresh_q)
+            except Exception:
+                dispatched = False
+        elif eff_scope == "concept":
+            snap = copy.deepcopy(rec2)
+            rec2["stage"] = "concept"
+            tid, mid = chat_threads.start_turn(rec2, "concept", user_text=message, thread_id=thread_id, initial_step=(("已挂载技能快照：" + ", ".join(skill_refs) + "\n") if skill_refs else "") + "处理排队意见，读取画面调整要求…", work_id=wid, skill_refs=skill_refs, attachments=attachments)
+            save_record(path, rec2)
+            evolution.schedule_distill(ctx, wid, "concept", message, snap, tid, mid)
+            if ctx.demo:
+                chat_threads.finish_turn(ctx, wid, tid, mid, "已处理排队意见并更新概念图方向。", changes=[{"label": "排队意见", "detail": message[:80]}])
+            else:
+                CONCEPT_POOL.submit(_run_concept_generation, ctx, wid, rec2["plan_digest"], ["概念图"], message, tid, mid)
+        elif eff_scope == "implementation":
+            _launch_build_worker(ctx, wid, rec2, note=message, thread_id=thread_id)
+        else:
+            tid, mid = chat_threads.start_turn(rec2, "tagging", user_text=message, thread_id=thread_id, initial_step=(("已挂载技能快照：" + ", ".join(skill_refs) + "\n") if skill_refs else "") + "处理排队意见，读取标签调整要求…", work_id=wid, skill_refs=skill_refs, attachments=attachments)
+            save_record(path, rec2)
+            if ctx.demo:
+                _run_ai_tagging(ctx, wid, message, tid, mid)
+            else:
+                DRAFT_POOL.submit(_run_ai_tagging, ctx, wid, message, tid, mid)
+        if dispatched:
+            with record_lock(path):
+                fresh, _ = load_record(ctx, wid)
+                fresh["pending_queue"] = [q for q in (fresh.get("pending_queue") or []) if q.get("id") != item_id]
+                save_record(path, fresh)
+
+
+def compact_conversation(ctx, wid: str) -> dict:
+    path = wallpaper_file(ctx, wid)
+    with record_lock(path):
+        rec, _ = load_record(ctx, wid)
+        summary_lines = [f"当前作品：{rec['plan'].get('title', wid)}（stage={rec['stage']}，V{rec['version']}）"]
+        if rec["plan"].get("title"):
+            summary_lines.append(f"已确认规划：{rec['plan']['title']} — {rec['plan'].get('subtitle', '')}")
+        for th in rec.get("threads") or []:
+            for m in (th.get("messages") or [])[-6:]:
+                if m.get("content"):
+                    summary_lines.append(f"{m.get('role', '')}：{m['content'][:240]}")
+        text = "\n".join(summary_lines)[:4000]
+        # M10: archive pre-existing threads (recoverable via thread-prefs
+        # archived=False) so context_usage drops; keep them, do not delete.
+        for old in rec.get("threads") or []:
+            old["archived"] = True
+        th = chat_threads.create_thread(rec, "planning", "上下文压缩摘要")
+        th["messages"].append({
+            "id": "msg_" + uuid4().hex[:8], "role": "assistant", "status": "done", "content": text,
+            "steps": [], "changes": [{"label": "上下文压缩", "detail": f"锚定 stage={rec['stage']} V{rec['version']}"}], "images": [],
+            "at": schema.now_iso(), "work_id": wid, "work_refs": [], "skill_refs": [], "attachments": [],
+        })
+        save_record(path, rec)
+    return build_view(ctx, wid)
 
 
 def get(ctx, route: str, query: dict):
@@ -1209,7 +1939,23 @@ def get(ctx, route: str, query: dict):
         items.sort(key=lambda x: (not x["action_needed"], x["stage"] == "archived", x["updated"]), reverse=False)
         # Sort: action_needed first, then active non-archived, sorted by updated desc within groups
         items.sort(key=lambda x: (0 if x["action_needed"] else (2 if x["stage"] == "archived" else 1), -_ts(x["updated"])))
-        return {"items": items, "taxonomy": schema.taxonomy_payload(), "image_service": image_config(ctx)}
+        return {"items": items, "taxonomy": schema.taxonomy_payload(), "image_service": image_config(ctx), "workspace": current_workspace(ctx)}
+
+    if route == "workspace":
+        return current_workspace(ctx)
+
+    if route == "workspaces":
+        ws = current_workspace(ctx)
+        return {"current": ws, "workspaces": [ws]}
+
+    if route == "conversations":
+        return list_conversations(ctx)
+
+    if route == "conversation":
+        return load_conversation(ctx, schema.clean_str(query.get("id", ""), 120))
+
+    if route == "skills-available":
+        return {"items": available_skills(ctx)}
 
     if route == "adb-devices":
         if ctx.demo:
@@ -1375,9 +2121,8 @@ def _run_quick_check_in_chat(ctx, wid: str, check_mode: str, tid: str, mid: str)
 
 
 def post(ctx, route: str, data: dict):
-    if route == "create":
-        return create_from_idea(ctx, data.get("idea", ""), data.get("id", ""))
-
+    # No user-facing direct-create route: creation is decided by the
+    # conversation model (conversation-send). See create_from_idea callers.
     if route == "adb-connect":
         return delivery_checks.connect_wireless_adb(
             ctx,
@@ -1385,6 +2130,88 @@ def post(ctx, route: str, data: dict):
             str(data.get("pair_address", "")),
             str(data.get("pair_code", "")),
         )
+
+    if route == "conversation-create":
+        active = schema.clean_str(data.get("active_work_id", "") or data.get("current_work_id", ""), 96)
+        if active:
+            wallpaper_file(ctx, active)
+        resolved_ws = _validate_workspace_id(ctx, data.get("workspace_id", ""))
+        conv = create_conversation(ctx, schema.clean_str(data.get("title", ""), 120), active, current_work_id=active, workspace_id=resolved_ws)
+        return {"conversation": conv, "workspace": current_workspace(ctx)}
+
+    if route == "conversation-send":
+        # Persistence only. Creation/routing decisions belong to the LLM via
+        # agent-tools (see agent_gateway). This route never classifies intent
+        # and never auto-creates a work; it just appends the user message.
+        cid = schema.clean_str(data.get("conversation_id", ""), 120)
+        path = _conversation_file(ctx, cid)
+        with record_lock(path):
+            conv = load_conversation(ctx, cid)
+            content = schema.clean_str(data.get("message", ""), 8000)
+            if not content and not data.get("attachments"):
+                raise PipelineError("请输入消息内容。")
+            work_id = schema.clean_str(data.get("work_id", "") or conv.get("current_work_id", "") or conv.get("active_work_id", ""), 96)
+            _validate_workspace_id(ctx, data.get("workspace_id", "") or conv.get("workspace_id", ""))
+            skill_refs = validate_skill_refs(ctx, data.get("skillRefs") or data.get("skill_refs"))
+            attachments = schema.normalize_attachments(data.get("attachments"))
+            conv["messages"].append({
+                "id": "cmsg_" + uuid4().hex[:8], "role": "user", "content": content,
+                "work_id": work_id, "skill_refs": skill_refs, "attachments": attachments, "at": schema.now_iso(),
+            })
+            if work_id:
+                conv["current_work_id"] = work_id
+                conv["active_work_id"] = work_id
+                refs = list(conv.get("referenced_work_ids") or [])
+                for r in data.get("workRefs") or []:
+                    r = schema.clean_str(r, 96)
+                    if r and r != work_id and r not in refs:
+                        refs.append(r)
+                conv["referenced_work_ids"] = refs[:12]
+            if not conv.get("title") or conv.get("title") == "新对话":
+                conv["title"] = chat_threads.derive_thread_title(content, "planning") if content else "新对话"
+            conv["draft"] = ""
+            conv["unread"] = False
+            saved = save_conversation(ctx, conv)
+        return {"conversation": saved}
+
+    if route == "conversation-bind":
+        cid = schema.clean_str(data.get("conversation_id", ""), 120)
+        path = _conversation_file(ctx, cid)
+        with record_lock(path):
+            conv = load_conversation(ctx, cid)
+            _validate_workspace_id(ctx, data.get("workspace_id", "") or conv.get("workspace_id", ""))
+            work_id = schema.clean_str(data.get("work_id", "") or data.get("current_work_id", ""), 96)
+            if work_id:
+                wallpaper_file(ctx, work_id)
+            conv["current_work_id"] = work_id
+            conv["active_work_id"] = work_id
+            saved = save_conversation(ctx, conv)
+        return {"conversation": saved}
+
+    if route in ("conversation-rename", "conversation-pin", "conversation-archive", "conversation-delete", "conversation-draft"):
+        cid = schema.clean_str(data.get("conversation_id", ""), 120)
+        path = _conversation_file(ctx, cid)
+        if route == "conversation-delete":
+            with record_lock(path):
+                if not path.is_file():
+                    raise PipelineError("对话不存在。", 404)
+                path.unlink()
+            return {"deleted": cid}
+        with record_lock(path):
+            conv = load_conversation(ctx, cid)
+            if route == "conversation-rename":
+                title = schema.clean_str(data.get("title", ""), 120)
+                if not title:
+                    raise PipelineError("请输入对话标题。")
+                conv["title"] = title
+            elif route == "conversation-pin":
+                conv["pinned"] = bool(data.get("pinned", not conv.get("pinned", False)))
+            elif route == "conversation-archive":
+                conv["archived"] = bool(data.get("archived", True))
+            else:
+                conv["draft"] = schema.clean_str(data.get("draft", ""), 6000)
+            saved = save_conversation(ctx, conv)
+        return {"conversation": saved}
 
     wid = schema.clean_str(data.get("id", ""), 96)
     path = wallpaper_file(ctx, wid)
@@ -1479,6 +2306,11 @@ def post(ctx, route: str, data: dict):
                     j["detail"] = "已手动终止本次执行"
                     j.pop("pid", None)
                     j.pop("note", None)
+            # M1: cancel also clears the pending queue in this same critical
+            # section, so stopped turns never leave queued opinions behind
+            # blocking the confirmation gate (frontend restores them to the
+            # composer from its pre-call snapshot).
+            rec["pending_queue"] = []
             save_record(path, rec)
         return build_view(ctx, wid)
 
@@ -1574,11 +2406,95 @@ def post(ctx, route: str, data: dict):
             save_record(path, rec)
             return build_view(ctx, wid)
 
+        if route == "thread-prefs":
+            tid = schema.clean_str(data.get("thread_id", ""), 80)
+            th = next((t for t in rec["threads"] if t["id"] == tid), None)
+            if not th:
+                raise PipelineError("未找到该对话线程。", 404)
+            if "pinned" in data:
+                th["pinned"] = bool(data.get("pinned"))
+            if "archived" in data:
+                th["archived"] = bool(data.get("archived"))
+            th["updated_at"] = schema.now_iso()
+            save_record(path, rec)
+            return build_view(ctx, wid)
+
+        if route == "compact":
+            save_record(path, rec)
+            view = compact_conversation(ctx, wid)
+            return view
+
+        if route == "restore-concept":
+            image = schema.clean_str(data.get("image", ""), 4096)
+            target = next((c for c in rec.get("concepts", []) if c.get("image") == image), None)
+            if not target:
+                raise PipelineError("未找到该概念图版本。")
+            rec["concepts"] = [c for c in rec["concepts"] if c["image"] != image]
+            restored = dict(target)
+            restored["plan_digest"] = rec["plan_digest"]
+            restored["plan_version"] = rec["version"]
+            rec["concepts"].append(restored)
+            # M9: restoring a concept rewinds to concept stage and clears the
+            # catalog confirmation (same口径 as reopen-stage/resolve reopen).
+            # Only concept/tagging/archived may be rewound this way; other
+            # stages (planning/implementation) keep their stage but still
+            # clear confirmed if rewound from a final state.
+            if rec.get("stage") in ("concept", "tagging", "archived"):
+                rec["stage"] = "concept"
+                rec["catalog"]["confirmed"] = False
+            rec["history"].append({"at": schema.now_iso(), "action": "restore-concept", "version": rec["version"], "note": f"恢复概念图 {target.get('title', '')} 为当前结果（需重新确认概念图）"})
+            save_record(path, rec)
+            return build_view(ctx, wid)
+
         if route == "chat":
             message = schema.clean_str(data.get("message", ""), 3000)
             if not message:
                 raise PipelineError("请输入你想让 AI 修改的内容。")
+            # D-H2: resolve/validate the skill snapshot BEFORE any stage
+            # mutation or save, so a snapshot failure cannot half-apply.
+            wanted_work = schema.clean_str(data.get("work_id", ""), 96)
+            if wanted_work and wanted_work != wid:
+                raise PipelineError("一段对话首期只能推进当前作品，其他作品仅作参考引用。")
+            work_refs_raw = data.get("workRefs") or data.get("work_refs") or []
+            work_refs = [schema.clean_str(x, 96) for x in work_refs_raw if isinstance(x, str) and x.strip()][:8]
+            skill_refs = validate_skill_refs(ctx, data.get("skillRefs") or data.get("skill_refs"))
+            attachments = schema.normalize_attachments(data.get("attachments"))
+            delivery = data.get("delivery", "queue")
+            if delivery not in schema.DELIVERY_MODES:
+                delivery = "queue"
+            action = schema.clean_str(data.get("action", ""), 80)
             thread_id = schema.clean_str(data.get("thread_id", ""), 80)
+            busy = (
+                rec.get("jobs", {}).get("draft", {}).get("status") == "running"
+                or rec.get("jobs", {}).get("concept", {}).get("status") == "running"
+                or rec.get("jobs", {}).get("build", {}).get("status") == "running"
+                or any(t.get("status") == "running" for t in rec.get("threads") or [])
+            )
+            if busy and action not in ("cancel", "stop"):
+                if delivery == "interrupt":
+                    _cancel_active_workers_locked(wid, rec)
+                    save_record(path, rec)
+                    rec, _ = load_record(ctx, wid)
+                else:
+                    # M12: explicit refusal beyond the shared cap — never
+                    # silently truncate the user's queued opinions.
+                    if len(rec.get("pending_queue") or []) >= schema.MAX_PENDING_QUEUE:
+                        raise PipelineError(f"排队消息已达上限（{schema.MAX_PENDING_QUEUE} 条），请先处理或撤回后再发送。")
+                    # queue 为默认；steer 在无可靠注入点时与 queue 同等处理，
+                    # 并在响应中明示「在当前步骤结束后处理」，不静默直行。
+                    rec.setdefault("pending_queue", []).append(schema.normalize_pending_message({
+                        "id": "q_" + uuid4().hex[:10],
+                        "message": message,
+                        "work_id": wid,
+                        "skill_refs": skill_refs,
+                        "attachments": attachments,
+                        "at": schema.now_iso(),
+                    }))
+                    save_record(path, rec)
+                    return {"queued": True, "delivery": delivery, "thread_id": thread_id, "view": build_view(ctx, wid)}
+            interaction_id = schema.clean_str(data.get("interactionId", "") or data.get("interaction_id", ""), 300)
+            if interaction_id:
+                _interaction_for(rec, interaction_id, ctx, wid)
             existing_th = next((t for t in rec["threads"] if t["id"] == thread_id), None) if thread_id else None
             default_scope = rec["stage"] if rec["stage"] != "archived" else "tagging"
             base_scope = data.get("scope") if data.get("scope") in chat_threads.SCOPE_DEFAULTS else (existing_th["scope"] if existing_th else default_scope)
@@ -1588,6 +2504,8 @@ def post(ctx, route: str, data: dict):
             if routing["mode"] == "run_test":
                 test_mode = routing["test_mode"]
                 use_tid = thread_id if (existing_th and existing_th["scope"] == "implementation") else ""
+                if skill_refs:
+                    message = skill_snapshot(ctx, skill_refs) + "\n\n" + message
                 tid, mid = chat_threads.start_turn(
                     rec,
                     "implementation",
@@ -1595,6 +2513,7 @@ def post(ctx, route: str, data: dict):
                     thread_id=use_tid,
                     default_title="真机调试实测" if test_mode == "device" else "模拟器实测",
                     initial_step="识别到实测指令，准备直接推包运行客观诊断…",
+                    work_id=wid, skill_refs=skill_refs, work_refs=work_refs, attachments=attachments,
                 )
                 save_record(path, rec)
                 if ctx.demo:
@@ -1608,9 +2527,25 @@ def post(ctx, route: str, data: dict):
 
             if scope == "planning":
                 use_tid = thread_id if (existing_th and existing_th["scope"] == "planning") else ""
+                if skill_refs:
+                    message = skill_snapshot(ctx, skill_refs) + "\n\n" + message
                 rec["stage"] = "planning"
                 save_record(path, rec)
                 _, _, tid = start_draft_job(ctx, wid, message, thread_id=use_tid, user_text=message, is_feedback=True)
+                # Persist ref fields on the user message start_draft_job created.
+                with record_lock(path):
+                    fresh_q, _ = load_record(ctx, wid)
+                    for th in fresh_q.get("threads") or []:
+                        if th["id"] == tid:
+                            for m in reversed(th.get("messages") or []):
+                                if m.get("role") == "user":
+                                    m["work_id"] = wid
+                                    m["skill_refs"] = skill_refs
+                                    m["work_refs"] = work_refs
+                                    m["attachments"] = attachments
+                                    break
+                            break
+                    save_record(path, fresh_q)
                 return {"thread_id": tid, "view": build_view(ctx, wid)}
 
             if scope == "concept":
@@ -1648,6 +2583,8 @@ def post(ctx, route: str, data: dict):
                     if routing["bump_version"]
                     else "读取画面修改要求与自进化经验…"
                 )
+                if skill_refs:
+                    first_step = "已挂载技能快照（下一条消息生效）：" + ", ".join(skill_refs) + "\n" + first_step
                 tid, mid = chat_threads.start_turn(
                     rec,
                     "concept",
@@ -1655,6 +2592,7 @@ def post(ctx, route: str, data: dict):
                     thread_id=use_tid,
                     default_title=default_th_title,
                     initial_step=first_step,
+                    work_id=wid, skill_refs=skill_refs, work_refs=work_refs, attachments=attachments,
                 )
                 rec["history"].append({
                     "at": schema.now_iso(),
@@ -1682,12 +2620,15 @@ def post(ctx, route: str, data: dict):
                 return {"thread_id": tid, "view": build_view(ctx, wid)}
 
             # scope == "tagging"
+            if skill_refs:
+                message = skill_snapshot(ctx, skill_refs) + "\n\n" + message
             tid, mid = chat_threads.start_turn(
                 rec,
                 "tagging",
                 user_text=message,
                 thread_id=thread_id,
                 initial_step="读取当前标签与适配画面比例配置…",
+                work_id=wid, skill_refs=skill_refs, work_refs=work_refs, attachments=attachments,
             )
             save_record(path, rec)
             if ctx.demo:
@@ -1706,6 +2647,7 @@ def post(ctx, route: str, data: dict):
             return build_view(ctx, wid)
 
         if route == "approve-plan":
+            _assert_no_unhandled_queue(rec)
             if not rec["plan"]["title"] or not rec["plan"]["composition"]:
                 raise PipelineError("请确保壁纸名称与构图说明已填写。")
             rec["stage"] = "concept"
@@ -1768,6 +2710,7 @@ def post(ctx, route: str, data: dict):
             return build_view(ctx, wid)
 
         if route in ("approve-concept", "rebuild"):
+            _assert_no_unhandled_queue(rec)
             current = [c for c in rec["concepts"] if c["plan_digest"] == rec["plan_digest"]]
             if route == "approve-concept" and not any(c["role"] == "概念图" for c in current):
                 raise PipelineError("请等待概念图生成完成（或手动上传一张概念图）后再启动编码实施。")
@@ -1804,6 +2747,7 @@ def post(ctx, route: str, data: dict):
             return build_view(ctx, wid)
 
         if route == "manual-override":
+            _assert_no_unhandled_queue(rec)
             status = data.get("status", "")
             note = schema.clean_str(data.get("note", ""), 1000)
             if status not in ("passed", "returned"):
@@ -1822,6 +2766,7 @@ def post(ctx, route: str, data: dict):
             return build_view(ctx, wid)
 
         if route == "confirm-catalog":
+            _assert_no_unhandled_queue(rec)
             sha = rec["delivery"].get("sha", "")
             checks = {m: delivery_checks.report(ctx, sha, m) for m in ("simulator", "device")} if sha else {}
             incoming_cat = data.get("catalog") if isinstance(data.get("catalog"), dict) else {}
@@ -1874,5 +2819,232 @@ def post(ctx, route: str, data: dict):
             rec["history"].append({"at": schema.now_iso(), "action": "reopen", "version": rec["version"], "note": f"回到「{schema.STAGE_LABELS[target_stage]}」阶段调整"})
             save_record(path, rec)
             return build_view(ctx, wid)
+
+        if route == "queue-remove":
+            qid = schema.clean_str(data.get("queue_id", ""), 80)
+            before = len(rec.get("pending_queue") or [])
+            rec["pending_queue"] = [q for q in (rec.get("pending_queue") or []) if q.get("id") != qid]
+            if len(rec["pending_queue"]) == before:
+                raise PipelineError("未找到该排队消息。", 404)
+            save_record(path, rec)
+            return build_view(ctx, wid)
+
+        if route == "queue-edit":
+            qid = schema.clean_str(data.get("queue_id", ""), 80)
+            item = next((q for q in (rec.get("pending_queue") or []) if q.get("id") == qid), None)
+            if not item:
+                raise PipelineError("未找到该排队消息。", 404)
+            new_message = schema.clean_str(data.get("message", item.get("message", "")), 6000)
+            # D-L1: editing to empty must not silently delete the queue item
+            # (normalize drops empty-message rows); reject explicitly.
+            if not new_message:
+                raise PipelineError("排队消息内容不能为空；如需删除请使用撤回。")
+            item["message"] = new_message
+            save_record(path, rec)
+            return build_view(ctx, wid)
+
+        if route == "resolve-interaction":
+            iid = schema.clean_str(data.get("interactionId", "") or data.get("interaction_id", ""), 300)
+            pending = _interaction_for(rec, iid, ctx, wid)
+            selected = schema.clean_str(data.get("selected", "") or data.get("optionId", "") or data.get("option_id", ""), 300)
+            note = schema.clean_str(data.get("note", ""), 2000)
+            opt = next((o for o in pending.get("options") or [] if o.get("id") == selected), None)
+            if not opt:
+                raise PipelineError("请选择有效的确认选项。")
+            kind = opt.get("kind", "")
+            # L1 + H1: validate BEFORE persisting the draft, so a rejected
+            # submission consumes no revision. Approve/revise carry the same
+            # queue guard as the direct endpoints (approve-plan etc.).
+            if kind in ("approve", "revise"):
+                _assert_no_unhandled_queue(rec)
+            if pending.get("risk") and kind == "approve":
+                if not data.get("risk_confirmed"):
+                    raise PipelineError("高风险动作需勾选风险确认后才能提交。")
+            if kind == "revise":
+                if not note:
+                    raise PipelineError("修改反馈不能为空：请填写附言或在对话中说明修改意见。")
+            drafts = rec.setdefault("interaction_drafts", {})
+            drafts[iid] = {"selected": selected, "note": note, "updated_at": schema.now_iso()}
+            rec["interaction_drafts"] = schema.normalize_interaction_drafts(drafts)
+            save_record(path, rec)
+            if kind == "revise":
+                rec["stage"] = pending.get("stage", rec["stage"])
+                save_record(path, rec)
+                cid = schema.clean_str(data.get("conversation_id", ""), 120)
+                if cid:
+                    try:
+                        cpath = _conversation_file(ctx, cid)
+                        with record_lock(cpath):
+                            conv = load_conversation(ctx, cid)
+                            conv["messages"].append({
+                                "id": "cmsg_" + uuid4().hex[:8], "role": "user", "content": note,
+                                "work_id": wid, "skill_refs": [], "attachments": [], "at": schema.now_iso(),
+                            })
+                            save_conversation(ctx, conv)
+                    except PipelineError:
+                        pass
+                if pending["kind"] == "approve-plan":
+                    message = note
+                    rec["stage"] = "planning"
+                    save_record(path, rec)
+                    start_draft_job(ctx, wid, message, thread_id="@auto", user_text=message, is_feedback=True)
+                elif pending["kind"] == "approve-concept":
+                    rec["stage"] = "concept"
+                    save_record(path, rec)
+                    tid2, mid2 = chat_threads.start_turn(rec, "concept", user_text=note, thread_id="@auto", default_title="重绘概念图（附言）", initial_step="按附言重绘概念图，先出新版再确认…")
+                    save_record(path, rec)
+                    if ctx.demo:
+                        chat_threads.finish_turn(ctx, wid, tid2, mid2, "已按附言重绘概念图，请确认新版后再进入实施。", changes=[{"label": "重绘附言", "detail": note[:80]}])
+                    else:
+                        CONCEPT_POOL.submit(_run_concept_generation, ctx, wid, rec["plan_digest"], ["概念图"], note, tid2, mid2)
+                else:
+                    tid2, mid2 = chat_threads.start_turn(rec, "tagging", user_text=note, thread_id="@auto", initial_step="按附言调整定稿信息…")
+                    save_record(path, rec)
+                    if ctx.demo:
+                        _run_ai_tagging(ctx, wid, note, tid2, mid2)
+                    else:
+                        DRAFT_POOL.submit(_run_ai_tagging, ctx, wid, note, tid2, mid2)
+                return build_view(ctx, wid)
+            if kind == "upload":
+                return build_view(ctx, wid)
+            if kind == "info":
+                return build_view(ctx, wid)
+            if pending.get("kind") == "proposal-approval":
+                # L2: apply/reject a structured preference proposal. The
+                # shared draft persist above already ran; approval replays
+                # proposal-time-validated patches against the fresh record
+                # (token was checked at post() entry, base_version here).
+                from . import agent_tools as _agent_tools
+                proposal_id = schema.clean_str((pending.get("payload") or {}).get("proposal_id", ""), 80)
+                proposals = list(rec.get("pending_preferences_proposals") or [])
+                prop = next((p for p in proposals if p.get("proposal_id") == proposal_id and p.get("status") == "pending"), None)
+                if prop is None:
+                    raise PipelineError("偏好提议已失效（不存在或已处理），请刷新后重试。", 409)
+                if kind == "reject":
+                    prop["status"] = "rejected"
+                    rec["pending_preferences_proposals"] = schema.normalize_preferences_proposals(proposals)
+                    _drop_legacy_proposal_draft(rec, proposal_id)
+                    rec["interaction_drafts"] = schema.normalize_interaction_drafts(rec.get("interaction_drafts") or {})
+                    save_record(path, rec)
+                    return build_view(ctx, wid)
+                # approve: queue guard already applied above (kind==approve);
+                # stale base_version means the archive moved since proposal.
+                if int(prop.get("base_version", rec["version"])) != int(rec.get("version", 1)):
+                    raise PipelineError("该作品档案自提议以来已变更，请让模型重新读取并提议。", 409)
+                stored, _diff = _agent_tools._validated_proposal_patches(wid, rec, prop.get("patches") or {})
+                confirmed_before = bool((rec.get("catalog") or {}).get("confirmed", False))
+                if "attributes" in stored or "plan" in stored:
+                    new_attrs, new_plan = _agent_tools._merged_plan_patch(
+                        wid, rec, {k: stored[k] for k in ("attributes", "plan") if k in stored})
+                    rec["attributes"] = new_attrs
+                    rec["plan"] = new_plan
+                if "catalog" in stored:
+                    new_cat = _agent_tools._merged_catalog_patch(rec, stored["catalog"])
+                    # L2 boundary ④: catalog patches never flip `confirmed`;
+                    # only the confirm-catalog gate may set it.
+                    new_cat["confirmed"] = confirmed_before
+                    rec["catalog"] = new_cat
+                rec["version"] = int(rec.get("version", 1)) + 1
+                rec["history"].append({"at": schema.now_iso(), "action": "preferences-proposal-applied", "version": rec["version"], "note": f"偏好提议 {proposal_id} 经确认卡应用"})
+                prop["status"] = "applied"
+                rec["pending_preferences_proposals"] = schema.normalize_preferences_proposals(proposals)
+                _drop_legacy_proposal_draft(rec, proposal_id)
+                rec["interaction_drafts"] = schema.normalize_interaction_drafts(rec.get("interaction_drafts") or {})
+                save_record(path, rec)
+                return build_view(ctx, wid)
+            if kind == "reopen":
+                _assert_no_unhandled_queue(rec)
+                target = data.get("stage") or ("implementation" if selected == "reopen-implementation" else "planning" if pending["kind"] == "approve-plan" else "concept")
+                if target not in ("planning", "concept", "implementation", "tagging"):
+                    target = "concept"
+                rec["stage"] = target
+                rec["catalog"]["confirmed"] = False
+                rec["history"].append({"at": schema.now_iso(), "action": "reopen", "version": rec["version"], "note": f"经确认卡退回「{schema.STAGE_LABELS[target]}」阶段"})
+                save_record(path, rec)
+                return build_view(ctx, wid)
+            # approve path: delegate to domain endpoints which enforce business gates + queue guard
+            endpoint = pending.get("endpoint", "")
+            payload: dict = {"id": wid, "token": tok}
+            if endpoint.endswith("approve-plan"):
+                if not rec["plan"]["title"] or not rec["plan"]["composition"]:
+                    raise PipelineError("请确保壁纸名称与构图说明已填写。")
+                rec["stage"] = "concept"
+                rec["history"].append({"at": schema.now_iso(), "action": "approve-plan", "version": rec["version"], "note": "确认规划与属性"})
+                roles = ["概念图", "动作图"] if rec["attributes"]["requires_action_image"] else ["概念图"]
+                missing = [r for r in roles if not any(c["role"] == r and c["plan_digest"] == rec["plan_digest"] for c in rec["concepts"])]
+                if missing and not ctx.demo:
+                    tid3, mid3 = chat_threads.start_turn(rec, "concept", default_title="自动绘制概念图", initial_step=f"规划已确认，准备绘制 {', '.join(missing)}…")
+                    save_record(path, rec)
+                    CONCEPT_POOL.submit(_run_concept_generation, ctx, wid, rec["plan_digest"], missing, "", tid3, mid3)
+                else:
+                    save_record(path, rec)
+                return build_view(ctx, wid)
+            if endpoint.endswith("approve-concept"):
+                current = [c for c in rec["concepts"] if c["plan_digest"] == rec["plan_digest"]]
+                if not any(c["role"] == "概念图" for c in current):
+                    raise PipelineError("请等待概念图生成完成（或手动上传一张概念图）后再启动编码实施。")
+                _launch_build_worker(ctx, wid, rec, note=note)
+                return build_view(ctx, wid)
+            if endpoint.endswith("manual-override"):
+                status = "passed" if selected == "pass" else "returned"
+                rec["delivery"]["manual_override"] = {"status": status, "note": note, "at": schema.now_iso()}
+                if status == "passed":
+                    sha2 = rec["delivery"].get("sha", "")
+                    checks2 = {m: delivery_checks.report(ctx, sha2, m) for m in ("simulator", "device")} if sha2 else {}
+                    rec["stage"] = "tagging"
+                    rec["catalog"] = schema.normalize_catalog(None, rec["attributes"], rec["plan"], rec["delivery"], checks2)
+                    rec["history"].append({"at": schema.now_iso(), "action": "manual-pass", "version": rec["version"], "note": note or "人工放行进入打标定稿"})
+                else:
+                    rec["stage"] = "implementation"
+                    rec["history"].append({"at": schema.now_iso(), "action": "manual-return", "version": rec["version"], "note": note or "退回修改"})
+                save_record(path, rec)
+                return build_view(ctx, wid)
+            if endpoint.endswith("confirm-catalog"):
+                incoming_cat = data.get("catalog") if isinstance(data.get("catalog"), dict) else {}
+                sha3 = rec["delivery"].get("sha", "")
+                checks3 = {m: delivery_checks.report(ctx, sha3, m) for m in ("simulator", "device")} if sha3 else {}
+                cat = schema.normalize_catalog(incoming_cat, rec["attributes"], rec["plan"], rec["delivery"], checks3)
+                if not any(item["enabled"] for item in cat["supported_aspects"]):
+                    raise PipelineError("请至少勾选一项适配的画面比例。")
+                if sum(len(v) for v in cat["tags"].values()) == 0:
+                    raise PipelineError("请至少保留或添加一个作品标签。")
+                cat["confirmed"] = True
+                bundle_path = resolve_bundle_path(ctx, rec["delivery"].get("path", ""))
+                archived_paths = list(cat.get("archived_paths") or [])
+                if bundle_path and bundle_path.is_file() and not ctx.demo:
+                    if not (ctx.root / "samples").is_dir():
+                        raise PipelineError("找不到 Hub 壁纸库，请检查 WWP_HUB_ROOT。")
+                    sample_target = ctx.root / "samples" / f"{wid}.wwp.webp"
+                    if bundle_path.resolve() != sample_target.resolve():
+                        atomic_write(sample_target, bundle_path.read_bytes())
+                    rel_sample = f"samples/{wid}.wwp.webp"
+                    if rel_sample not in archived_paths:
+                        archived_paths.append(rel_sample)
+                cat["archived_paths"] = archived_paths
+                if sha3:
+                    atomic_write(ctx.data / "checks" / sha3 / "catalog.json", (json.dumps({"id": wid, "sha": sha3, **cat}, ensure_ascii=False, indent=2) + "\n").encode("utf-8"))
+                rec["catalog"] = cat
+                rec["stage"] = "archived"
+                rec["history"].append({"at": schema.now_iso(), "action": "archived", "version": rec["version"], "note": "完成标签与画面比例定稿归档"})
+                save_record(path, rec)
+                return build_view(ctx, wid)
+            return build_view(ctx, wid)
+
+        if route == "interaction-draft":
+            iid = schema.clean_str(data.get("interactionId", "") or data.get("interaction_id", ""), 300)
+            if not iid:
+                raise PipelineError("缺少待确认标识。")
+            drafts = rec.setdefault("interaction_drafts", {})
+            drafts[iid] = {
+                "selected": schema.clean_str(data.get("selected", ""), 300),
+                "note": schema.clean_str(data.get("note", ""), 2000),
+                "updated_at": schema.now_iso(),
+            }
+            rec["interaction_drafts"] = schema.normalize_interaction_drafts(drafts)
+            save_record(path, rec)
+            return build_view(ctx, wid)
+
+        # M1: the former duplicate cancel-turn branch here was dead code
+        # (the earlier cancel-turn route returns first). Removed.
 
     raise PipelineError("未知流水线指令。", 404)

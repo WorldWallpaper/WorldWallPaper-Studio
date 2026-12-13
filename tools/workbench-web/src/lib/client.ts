@@ -13,13 +13,123 @@ export interface WpAttributes {
   requires_action_image: boolean;
 }
 
+export type ReferenceRole = "style" | "composition" | "base" | "subject";
+
 export interface WpReference {
   kind: "visual" | "inspiration";
   url: string;
   title: string;
   borrow: string;
   image: string;
+  role?: ReferenceRole;
   credit?: string;
+}
+
+export interface OpenQuestionOption {
+  value: string;
+  label: string;
+  note?: string;
+  recommended?: boolean;
+}
+
+export interface OpenQuestion {
+  id: string;
+  question: string;
+  field?: string;
+  multi?: boolean;
+  options: OpenQuestionOption[];
+}
+
+export interface WpAttachment {
+  name: string;
+  kind: "image" | "text";
+  url?: string;
+  content?: string;
+}
+
+export interface PendingOption {
+  id: string;
+  label: string;
+  kind: string;
+}
+
+export interface PendingInteraction {
+  interactionId: string;
+  kind: string;
+  work_id: string;
+  version: number;
+  stage: StageKey;
+  digest?: string;
+  title: string;
+  endpoint: string;
+  options: PendingOption[];
+  payload?: Record<string, any>;
+  risk?: boolean;
+  queue_blocked?: boolean;
+  draft?: { selected?: string; note?: string; updated_at?: string };
+}
+
+/**
+ * Choice-card payload (design §1.3) — parallel to PendingInteraction, never
+ * merged with it: a clarification question ("待答复") with no work_id,
+ * version or endpoint; answering sends one ordinary user message.
+ */
+export interface QuestionRequest {
+  question_id: string;
+  conversation_id?: string;
+  turn_id?: string;
+  question: string;
+  options: { id: string; label: string; description?: string }[];
+  allow_multiple?: boolean;
+  allow_custom_input?: boolean;
+  default_option_id?: string;
+  created_at?: string;
+}
+
+export interface ContextUsage {
+  used_chars: number;
+  limit_chars: number;
+  ratio: number;
+  near_limit?: boolean;
+  over_limit?: boolean;
+}
+
+export interface JobHistoryRow {
+  id: string;
+  kind: string;
+  label: string;
+  status: string;
+  detail?: string;
+  at?: string;
+  thread_id?: string;
+  version?: number;
+  error?: string;
+}
+
+export interface WorkspaceInfo {
+  workspace_id: string;
+  label: string;
+  data_root?: string;
+  root?: string;
+  demo?: boolean;
+}
+
+export interface ConversationSummary {
+  id: string;
+  workspace_id?: string;
+  title: string;
+  /** Legacy mirror of current_work_id; ownership is workspace_id. */
+  active_work_id: string;
+  current_work_id?: string;
+  referenced_work_ids?: string[];
+  pinned?: boolean;
+  archived?: boolean;
+  unread?: boolean;
+  pending_count?: number;
+  draft?: string;
+  created_at: string;
+  updated_at: string;
+  messages?: any[];
 }
 
 export interface WpPlan {
@@ -30,6 +140,7 @@ export interface WpPlan {
   storyboard: string;
   linkages: string[];
   references: WpReference[];
+  open_questions?: OpenQuestion[];
 }
 
 export interface ChatStepItem {
@@ -47,6 +158,10 @@ export interface ChatTurnMessage {
   changes: { label: string; detail: string; skill_id?: string; rule_id?: string }[];
   images: string[];
   at: string;
+  work_id?: string;
+  work_refs?: string[];
+  skill_refs?: string[];
+  attachments?: WpAttachment[];
 }
 
 export interface WpThread {
@@ -57,7 +172,18 @@ export interface WpThread {
   codex_thread_id: string;
   created_at: string;
   updated_at: string;
+  pinned?: boolean;
+  archived?: boolean;
   messages: ChatTurnMessage[];
+}
+
+export interface PendingQueueItem {
+  id: string;
+  message: string;
+  work_id?: string;
+  skill_refs?: string[];
+  attachments?: WpAttachment[];
+  at: string;
 }
 
 export interface WpCatalog {
@@ -88,6 +214,9 @@ export interface WpSummary {
   jobs: Record<"draft" | "concept" | "build", { id: string; status: string; detail: string; at: string; role?: string }>;
   thread_count: number;
   thread_running: boolean;
+  workspace_id?: string;
+  pending_count?: number;
+  queue_count?: number;
   updated: string;
 }
 
@@ -113,8 +242,15 @@ export interface WpDetail extends WpSummary {
     };
     catalog: WpCatalog;
     threads: WpThread[];
+    pending_queue?: PendingQueueItem[];
+    interaction_drafts?: Record<string, { selected?: string; note?: string; updated_at?: string }>;
     updated: string;
   };
+  pending_interactions?: PendingInteraction[];
+  interaction_drafts?: Record<string, { selected?: string; note?: string; updated_at?: string }>;
+  job_history?: JobHistoryRow[];
+  context_usage?: ContextUsage;
+  workspace?: WorkspaceInfo;
   checks_detail: Record<"simulator" | "device", {
     sha?: string;
     run?: string;
@@ -140,23 +276,35 @@ export interface WpDetail extends WpSummary {
   image_service: { enabled: boolean; reason: string; model: string; host: string };
 }
 
-export async function studioGet<T = any>(endpoint: string): Promise<T> {
-  const resp = await fetch(`/studio-api/${endpoint}`, { cache: "no-store", mode: "same-origin" });
-  const body = await resp.json();
+async function readJsonBody(resp: Response): Promise<any> {
+  const text = await resp.text();
+  if (!text.trim()) throw new Error(`空响应 (${resp.status})`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    // HTML error pages must not surface as raw SyntaxError.
+    throw new Error(`响应不是 JSON (${resp.status})`);
+  }
+}
+
+export async function studioGet<T = any>(endpoint: string, opts?: { signal?: AbortSignal }): Promise<T> {
+  const resp = await fetch(`/studio-api/${endpoint}`, { cache: "no-store", mode: "same-origin", signal: opts?.signal });
+  const body = await readJsonBody(resp);
   if (!resp.ok) throw new Error(body.error || `请求异常 (${resp.status})`);
   return body as T;
 }
 
-export async function studioPost<T = any>(endpoint: string, payload: Record<string, any> = {}): Promise<T> {
+export async function studioPost<T = any>(endpoint: string, payload: Record<string, any> = {}, opts?: { signal?: AbortSignal }): Promise<T> {
   const session = await studioGet<{ demo: boolean; request_token: string }>("session");
   const resp = await fetch(`/studio-api/${endpoint}`, {
     method: "POST",
     cache: "no-store",
     mode: "same-origin",
+    signal: opts?.signal,
     headers: { "Content-Type": "application/json", "X-Studio-Request": "1" },
     body: JSON.stringify({ ...payload, _studio_token: session.request_token }),
   });
-  const body = await resp.json();
+  const body = await readJsonBody(resp);
   if (!resp.ok) throw new Error(body.error || `提交失败 (${resp.status})`);
   return body as T;
 }

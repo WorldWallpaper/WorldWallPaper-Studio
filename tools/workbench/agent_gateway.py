@@ -1,0 +1,650 @@
+"""Single entry point from the chat UI to the Pi sidecar.
+
+Frontend calls POST /studio-api/agent-gateway/prompt once per user turn.
+This module:
+- ensures the conversation's user message is persisted (no classification,
+  no creation decision here — the LLM decides via tools),
+- forwards the turn to the Pi sidecar (single HTTP call, NDJSON streamed back
+  as a collected result for the current synchronous UI),
+- appends the assistant reply to the conversation timeline,
+- returns { reply, tool_calls, pending_interaction?, created_work_ids, view? }
+  so the frontend can refresh works/view without a second chat call.
+
+If the sidecar is unreachable, falls back to a clear error envelope; it never
+silently routes to the legacy classifier/chat path.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import time
+import urllib.request
+import uuid as _uuid_lib
+from pathlib import Path
+
+from . import pipeline, schema
+
+_SIDECAR_PROC: subprocess.Popen | None = None
+
+
+def _sidecar_port() -> int:
+    # D-L2: resolve lazily (not at import) so a malformed env var produces a
+    # clear error on use instead of breaking module import entirely.
+    raw = os.environ.get("WWP_AGENT_SIDECAR_PORT", "4319")
+    try:
+        port = int(raw)
+    except ValueError:
+        raise ValueError(f"环境变量 WWP_AGENT_SIDECAR_PORT 非法（应为端口号）：{raw!r}")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"环境变量 WWP_AGENT_SIDECAR_PORT 超出端口范围：{port}")
+    return port
+
+
+def _sidecar_url() -> str:
+    return f"http://127.0.0.1:{_sidecar_port()}"
+
+
+def _sidecar_pid_file() -> Path:
+    return Path("/tmp") / f"wwp-agent-sidecar-{_sidecar_port()}.pid"
+
+
+def _sidecar_log_file() -> Path:
+    return Path("/tmp") / f"wwp-agent-sidecar-{_sidecar_port()}.log"
+
+
+# Back-compat aliases (tests/entrypoints may read them); values resolved lazily
+# via helpers above — keep module import side-effect free (D-L2).
+try:
+    _SIDECAR_PORT = _sidecar_port()
+except Exception:
+    _SIDECAR_PORT = 4319
+_SIDECAR_URL = f"http://127.0.0.1:{_SIDECAR_PORT}"
+_SIDECAR_PID_FILE = Path("/tmp") / f"wwp-agent-sidecar-{_SIDECAR_PORT}.pid"
+_SIDECAR_LOG_FILE = Path("/tmp") / f"wwp-agent-sidecar-{_SIDECAR_PORT}.log"
+_SIDECAR_LAST_ERROR: str = ""
+
+
+def _find_node() -> str | None:
+    """Resolve a Linux node binary for the sidecar.
+
+    Order: explicit ``WWP_NODE_BIN``, then ``node`` on PATH (any ``.exe`` hit
+    is skipped — a WSL user's PATH may resolve ``node`` to the Windows
+    ``node.exe``, which cannot run the Linux sidecar entry), then
+    well-known install locations and fixed paths.
+    """
+    import shutil
+
+    explicit = os.environ.get("WWP_NODE_BIN", "")
+    if explicit:
+        return explicit
+    fixed = [
+        shutil.which("node"),
+        "/tmp/node-v22.21.1-linux-x64/bin/node",
+        str(Path.home() / ".local/node/bin/node"),
+        str(Path.home() / ".nvm/versions/node/default/bin/node"),
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ]
+    for cand in fixed:
+        if not cand:
+            continue
+        if cand.endswith(".exe"):
+            continue
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return cand
+    # Fall back to the newest nvm-installed node when present.
+    nvm_root = Path.home() / ".nvm/versions/node"
+    if nvm_root.is_dir():
+        versions = sorted((d for d in nvm_root.glob("*/bin/node") if d.is_file()), reverse=True)
+        if versions:
+            return str(versions[0])
+    return None
+
+
+def _sidecar_health() -> dict | None:
+    try:
+        with urllib.request.urlopen(f"{_sidecar_url()}/agent/health", timeout=2) as r:
+            data = json.loads(r.read())
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _token_matches(hint: str | None, token: str) -> bool:
+    # The sidecar reports only the last 6 chars of its configured token.
+    # A missing hint (older sidecar build, or started without a token) cannot
+    # prove staleness by itself; treat it as compatible rather than
+    # restart-looping. We only reject a *present* mismatching hint.
+    if not token or not hint:
+        return True
+    return hint == token[-6:]
+
+
+def _pid_looks_like_sidecar(pid: int) -> bool:
+    # H6: never signal by pid alone (pid reuse / shared /tmp pidfile across
+    # instances would kill an unrelated process). Verify /proc/<pid>/cmdline
+    # mentions the sidecar entry (node .../agent-sidecar/dist/index.js).
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    try:
+        args = [p.decode("utf-8", "replace") for p in raw.split(b"\0") if p]
+    except Exception:
+        return False
+    joined = " ".join(args)
+    return "agent-sidecar" in joined and ("dist/index.js" in joined or "src/index.ts" in joined)
+
+
+def _kill_pidfile_sidecar() -> bool:
+    """Terminate a previous run's sidecar recorded in the pidfile.
+
+    ``studio.sh stop`` only kills the Python server; the sidecar it spawned
+    would otherwise survive as an orphan holding the old session token.
+    Returns True when a recorded pid was actually signalled.
+    H6: signal only when cmdline verifies the pid is our sidecar; otherwise
+    just remove the stale pidfile (orphan cleanup semantics preserved).
+    """
+    try:
+        raw = _SIDECAR_PID_FILE.read_text()
+        pid = int(raw.strip())
+    except (OSError, ValueError):
+        return False
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if not _pid_looks_like_sidecar(pid):
+        try:
+            _SIDECAR_PID_FILE.unlink()
+        except OSError:
+            pass
+        return False
+    try:
+        os.kill(pid, 15)  # SIGTERM
+    except (OSError, ProcessLookupError):
+        pass
+    else:
+        for _ in range(10):
+            time.sleep(0.2)
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                break
+        else:
+            try:
+                os.kill(pid, 9)  # SIGKILL
+            except OSError:
+                pass
+    try:
+        _SIDECAR_PID_FILE.unlink()
+    except OSError:
+        pass
+    # Give the port a moment to free up before a respawn binds it.
+    for _ in range(10):
+        if _sidecar_health() is None:
+            break
+        time.sleep(0.2)
+    return True
+
+
+def _gateway_token(ctx) -> str:
+    return getattr(ctx, "request_token", "") or ""
+
+
+def _studio_port(ctx) -> int:
+    # Prefer the actual listening port recorded on Context; fall back to env,
+    # then the preview default. create_server(0) picks a random port, so the
+    # env/default alone would point callbacks at the wrong instance.
+    p = getattr(ctx, "port", 0) or 0
+    if p:
+        return int(p)
+    try:
+        return int(os.environ.get("WWP_STUDIO_PORT", "8765"))
+    except Exception:
+        return 8765
+
+
+def _ensure_sidecar(ctx) -> bool:
+    global _SIDECAR_PROC, _SIDECAR_LAST_ERROR
+    token = _gateway_token(ctx)
+    health = _sidecar_health()
+    # The health endpoint answering at all proves the process is alive;
+    # its `ok` flag only means the *model* is ready (credentials/catalog).
+    # Model-not-ready must NOT trigger a kill+respawn loop — surface the
+    # sidecar's own reason instead.
+    if health is not None and "pi_version" in health:
+        if _token_matches(health.get("token_hint"), token):
+            if health.get("ok"):
+                _SIDECAR_LAST_ERROR = ""
+                return True
+            _SIDECAR_LAST_ERROR = (
+                f"sidecar 进程正常，但模型未就绪（model={health.get('model') or '未知'}）："
+                f"{health.get('error') or '请检查模型凭据配置'}"
+            )
+            return False
+        # Present-but-mismatching hint: genuinely stale orphan (previous
+        # studio run, rotated request token) — fall through to respawn.
+    # Dead or stale: stop anything we spawned, clean up a recorded orphan.
+    if _SIDECAR_PROC is not None:
+        try:
+            _SIDECAR_PROC.terminate()
+            _SIDECAR_PROC.wait(timeout=3)
+        except Exception:
+            try:
+                _SIDECAR_PROC.kill()
+            except Exception:
+                pass
+        _SIDECAR_PROC = None
+    _kill_pidfile_sidecar()
+    sidecar_dir = Path(__file__).resolve().parent.parent / "agent-sidecar"
+    entry = sidecar_dir / "dist" / "index.js"
+    if not entry.is_file():
+        _SIDECAR_LAST_ERROR = f"sidecar entry 缺失：{entry}（需要先在 tools/agent-sidecar 执行 npm run build）"
+        return False
+    node = _find_node()
+    if not node:
+        _SIDECAR_LAST_ERROR = "找不到可用的 Linux node（已跳过 PATH 中的 Windows node.exe，如有请安装 Node ≥22.19 或设置 WWP_NODE_BIN）"
+        return False
+    env = dict(os.environ)
+    env["WWP_AGENT_SIDECAR_PORT"] = str(_sidecar_port())
+    env["WWP_STUDIO_BASE_URL"] = f"http://127.0.0.1:{_studio_port(ctx)}"
+    env["WWP_STUDIO_TOKEN"] = token
+    # Capture child stdout/stderr to a log file (instead of DEVNULL) so a
+    # failed spawn leaves actionable evidence instead of silent death.
+    try:
+        _log_fh = open(_SIDECAR_LOG_FILE, "ab", buffering=0)
+    except OSError:
+        _log_fh = subprocess.DEVNULL
+    try:
+        _SIDECAR_PROC = subprocess.Popen(
+            [node, str(entry)],
+            cwd=str(sidecar_dir),
+            env=env,
+            stdout=_log_fh, stderr=subprocess.STDOUT,
+        )
+    except Exception as exc:
+        _SIDECAR_LAST_ERROR = f"拉起 sidecar 失败（{node} {entry}）：{exc}"
+        return False
+    try:
+        _SIDECAR_PID_FILE.write_text(f"{_SIDECAR_PROC.pid}\n")
+    except OSError:
+        pass
+    # Cold start (Pi ModelRuntime.create) can take several seconds; allow up
+    # to ~12s before declaring the spawn failed.
+    for _ in range(48):
+        time.sleep(0.25)
+        h = _sidecar_health()
+        if h is not None and "pi_version" in h:
+            if not _token_matches(h.get("token_hint"), token):
+                break
+            if h.get("ok"):
+                _SIDECAR_LAST_ERROR = ""
+                return True
+            _SIDECAR_LAST_ERROR = (
+                f"sidecar 已启动，但模型未就绪（model={h.get('model') or '未知'}）："
+                f"{h.get('error') or '请检查模型凭据配置'}"
+            )
+            return False
+        if _SIDECAR_PROC.poll() is not None:
+            break
+    tail = ""
+    try:
+        tail = _SIDECAR_LOG_FILE.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1][:300]
+    except Exception:
+        pass
+    _SIDECAR_LAST_ERROR = (
+        f"sidecar 启动后未通过健康检查（exit={_SIDECAR_PROC.poll()}，node={node}"
+        + (f"，日志尾行：{tail}" if tail else "")
+        + "）"
+    )
+    return False
+
+
+def _sanitize_question_request(raw, cid: str = "") -> dict | None:
+    """Choice-card second line of defence (design §2.1/§6.2).
+
+    The sidecar validates locally; the gateway re-validates the exact same
+    contract (question non-empty ≤300, options 2~6 with unique ids,
+    label ≤120, description ≤300, default_option_id inside options) so a
+    skewed/malicious sidecar build cannot poison the conversation store.
+    Returns the normalized card (without turn_id — _save_assistant fills
+    that) or None when the card must be dropped. Dropping never fails the
+    turn: the card is an enhancement, the reply still persists.
+    """
+    if not isinstance(raw, dict):
+        return None
+    question = str(raw.get("question") or "").strip()
+    if not question or len(question) > 300:
+        return None
+    raw_options = raw.get("options")
+    if not isinstance(raw_options, list) or not (2 <= len(raw_options) <= 6):
+        return None
+    options: list[dict] = []
+    seen: set[str] = set()
+    for item in raw_options:
+        if not isinstance(item, dict):
+            return None
+        # clean_str raises past the cap — an overlong field must DROP the
+        # card, not fail the turn (§2.1), so length-check before cleaning.
+        oid_raw = item.get("id") if isinstance(item.get("id"), str) else ""
+        label_raw = item.get("label") if isinstance(item.get("label"), str) else ""
+        desc_raw = item.get("description") if isinstance(item.get("description"), str) else ""
+        if len(oid_raw.strip()) > 64 or len(label_raw.strip()) > 120 or len(desc_raw.strip()) > 300:
+            return None
+        oid = schema.clean_str(oid_raw, 64)
+        label = schema.clean_str(label_raw, 120)
+        description = schema.clean_str(desc_raw, 300)
+        if not oid or not label or oid in seen:
+            return None
+        seen.add(oid)
+        entry = {"id": oid, "label": label}
+        if description:
+            entry["description"] = description
+        options.append(entry)
+    default_id = schema.clean_str(raw.get("default_option_id", ""), 64)
+    if default_id and default_id not in seen:
+        return None
+    card: dict = {
+        "question_id": schema.clean_str(raw.get("question_id", ""), 80) or ("q_" + _uuid_lib.uuid4().hex[:8]),
+        "conversation_id": schema.clean_str(raw.get("conversation_id", "") or cid, 120),
+        "question": question,
+        "options": options,
+        "allow_multiple": bool(raw.get("allow_multiple", False)),
+        "allow_custom_input": bool(raw.get("allow_custom_input", True)),
+    }
+    if default_id:
+        card["default_option_id"] = default_id
+    turn_id = schema.clean_str(raw.get("turn_id", ""), 80)
+    if turn_id:
+        card["turn_id"] = turn_id
+    created_at = schema.clean_str(raw.get("created_at", ""), 64)
+    if created_at:
+        card["created_at"] = created_at
+    return card
+
+
+def _question_from_tool_calls(tool_calls) -> dict | None:
+    """Fallback rebuild (§2.5): when the sidecar body lacks
+    question_request (version skew), rebuild from the last successful
+    ask_user_question tool call's raw args and re-run the same sanitizer.
+    """
+    if not isinstance(tool_calls, list):
+        return None
+    rebuilt = None
+    for tc in tool_calls:
+        if not isinstance(tc, dict):
+            continue
+        if tc.get("name") == "ask_user_question" and tc.get("ok") and isinstance(tc.get("args"), dict):
+            rebuilt = _sanitize_question_request(tc["args"])
+    return rebuilt
+
+
+def _attachment_refs(attachments) -> list[dict]:
+    # H4: sidecar prompt must never carry full attachment binaries/data URLs
+    # every turn. Send only name/kind/url (+ a short text preview for text
+    # attachments, which are capped at 12000 chars by normalize).
+    out: list[dict] = []
+    for a in schema.normalize_attachments(attachments or []):
+        ref = {"name": a.get("name", ""), "kind": a.get("kind", "image"), "url": a.get("url", "")}
+        content = a.get("content") or ""
+        if a.get("kind") == "text" and content:
+            ref["content_preview"] = content[:2000]
+        out.append(ref)
+    return out
+
+
+def _save_turn(ctx, cid: str, content: str, work_id: str, skill_refs, attachments) -> dict:
+    # Persist user message without workflow decisions: no classification, no routing.
+    # M5(2): idempotent retry — a failed turn's user message is removed by
+    # _remove_turn on failure (see post), and a content+at retry dedupe here
+    # prevents double-write if the frontend resends after a lost response.
+    path = pipeline._conversation_file(ctx, cid)
+    from .server import record_lock
+    with record_lock(path):
+        conv = pipeline.load_conversation(ctx, cid)
+        clean_content = schema.clean_str(content, 8000)
+        # Dedupe an exact retry of the immediately-preceding failed/absent turn:
+        # if the last user message has identical content and no assistant reply
+        # followed it, reuse it instead of appending a duplicate.
+        msgs = conv.get("messages") or []
+        if msgs and msgs[-1].get("role") == "user" and msgs[-1].get("content") == clean_content:
+            return conv
+        conv["messages"].append({
+            "id": "cmsg_" + _uuid_lib.uuid4().hex[:8],
+            "role": "user",
+            "content": clean_content,
+            "work_id": schema.clean_str(work_id, 96),
+            "skill_refs": list(skill_refs or []),
+            "attachments": schema.normalize_attachments(attachments or []),
+            "at": schema.now_iso(),
+        })
+        # current_work_id follows explicit work_id only (UI recovery hint).
+        if work_id:
+            conv["current_work_id"] = work_id
+            conv["active_work_id"] = work_id
+        if not conv.get("title") or conv.get("title") == "新对话":
+            conv["title"] = pipeline.chat_threads.derive_thread_title(content, "planning") if content else "新对话"
+        conv["draft"] = ""
+        conv["unread"] = False
+        return pipeline.save_conversation(ctx, conv)
+
+
+def _remove_last_user_turn(ctx, cid: str, content: str) -> dict | None:
+    # M5(2): on sidecar/model failure, roll back the just-saved user message so
+    # a frontend retry (draft kept) writes exactly one user turn.
+    try:
+        path = pipeline._conversation_file(ctx, cid)
+    except Exception:
+        return None
+    from .server import record_lock
+    with record_lock(path):
+        try:
+            conv = pipeline.load_conversation(ctx, cid)
+        except Exception:
+            return None
+        msgs = conv.get("messages") or []
+        if msgs and msgs[-1].get("role") == "user" and msgs[-1].get("content") == content:
+            conv["messages"] = msgs[:-1]
+            return pipeline.save_conversation(ctx, conv)
+        return conv
+
+
+def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_request: dict | None = None) -> dict:
+    path = pipeline._conversation_file(ctx, cid)
+    from .server import record_lock
+    with record_lock(path):
+        conv = pipeline.load_conversation(ctx, cid)
+        # Choice card (§2.2): backfill turn_id/conversation_id/created_at on
+        # the sanitized card and store it on the assistant message itself —
+        # no card => no key (legacy conversations/clients see no change).
+        mid = "cmsg_" + _uuid_lib.uuid4().hex[:8]
+        msg = {
+            "id": mid,
+            "role": "assistant",
+            "content": text,
+            "work_id": work_ids[-1] if work_ids else (conv.get("current_work_id") or ""),
+            "skill_refs": [],
+            "attachments": [],
+            "at": schema.now_iso(),
+        }
+        if question_request:
+            card = dict(question_request)
+            card["conversation_id"] = cid
+            card["turn_id"] = mid
+            card["created_at"] = schema.now_iso()
+            msg["question_request"] = card
+            # Hand the backfilled card back to the caller via the message we
+            # just appended (post() reads it from the saved conversation).
+        conv["messages"].append(msg)
+        if work_ids:
+            conv["current_work_id"] = work_ids[-1]
+            conv["active_work_id"] = work_ids[-1]
+            refs = list(conv.get("referenced_work_ids") or [])
+            for w in work_ids:
+                if w not in refs:
+                    refs.append(w)
+            conv["referenced_work_ids"] = refs[:12]
+        return pipeline.save_conversation(ctx, conv)
+
+
+def get(ctx, route, query):
+    if route == "health":
+        ok = _ensure_sidecar(ctx)
+        return {
+            "ok": ok,
+            "sidecar_url": _sidecar_url(),
+            "node": _find_node(),
+            "last_error": _SIDECAR_LAST_ERROR or None,
+        }
+    return {"ok": False, "error": "unknown gateway route"}
+
+
+def post(ctx, route: str, data: dict):
+    if route != "prompt":
+        return {"ok": False, "error": f"unknown gateway route {route}"}
+    cid = schema.clean_str(data.get("conversation_id", ""), 120)
+    content = schema.clean_str(data.get("message", ""), 8000)
+    if not cid or not content:
+        return {"ok": False, "error": "缺少 conversation_id 或 message。"}
+
+    skill_refs = data.get("skillRefs") or data.get("skill_refs") or []
+    attachments = data.get("attachments") or []
+    try:
+        skill_refs = pipeline.validate_skill_refs(ctx, skill_refs)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    work_id_hint = schema.clean_str(data.get("work_id", "") or data.get("current_work_id", ""), 96)
+    try:
+        saved = _save_turn(ctx, cid, content, work_id_hint, skill_refs, attachments)
+    except ValueError as exc:
+        # H4: oversized inline attachment etc. — return error envelope, do not 500.
+        return {"ok": False, "error": str(exc)}
+
+    # Created works = wids present now but absent before this turn's tool calls.
+    # Snapshot before the prompt so the diff is exact (no guessing from args).
+    before_ids: set[str] = set()
+    try:
+        before_ids = {i["id"] for i in pipeline.get(ctx, "list", {}).get("items", [])}
+    except Exception:
+        before_ids = set()
+    if not _ensure_sidecar(ctx):
+        detail = _SIDECAR_LAST_ERROR or "sidecar 进程未正常启动"
+        rolled = _remove_last_user_turn(ctx, cid, content) or saved
+        return {
+            "ok": False,
+            "error": f"智能体服务未就绪（Pi sidecar 不可达）：{detail}。可用 agent_gateway/health 查看诊断信息。",
+            "conversation": rolled,
+        }
+
+    payload = {
+        "conversation_id": cid,
+        "message": content,
+        "workspace_id": data.get("workspace_id", ""),
+        "current_work_id": work_id_hint,
+        "skill_refs": skill_refs,
+        # H4: references only (name/kind/url), never full data URLs.
+        "attachments": _attachment_refs(attachments),
+    }
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    # H5: carry the derived sidecar auth header so /agent/prompt can verify
+    # the caller is this gateway (token-derived, no new user-configured key).
+    _tok = _gateway_token(ctx)
+    if _tok:
+        headers["X-WWP-Sidecar-Token"] = _tok
+    req = urllib.request.Request(
+        f"{_sidecar_url()}/agent/prompt",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            body = json.loads(raw) if raw.strip() else {}
+    except Exception as exc:
+        rolled = _remove_last_user_turn(ctx, cid, content) or saved
+        return {"ok": False, "error": f"智能体调用失败：{str(exc)[:300]}", "conversation": rolled}
+
+    # D-L2: normalize body type before any field access (non-dict previously
+    # raised AttributeError on the second .get).
+    if not isinstance(body, dict):
+        body = {"error": {"message": "智能体返回了非预期的响应格式。"}}
+    # Choice card (§2.1/§2.5): independent top-level field, parallel to
+    # pending_interaction. Sanitize (drop + log, never fail the turn);
+    # fall back to rebuilding from successful ask_user_question tool_calls.
+    question = _sanitize_question_request(body.get("question_request"), cid)
+    if question is None and body.get("question_request") is not None:
+        print(f"[agent_gateway] dropped malformed question_request cid={cid}", flush=True)
+    if question is None:
+        question = _question_from_tool_calls(body.get("tool_calls") or [])
+    if body.get("error"):
+        err = body.get("error") or {}
+        msg = err.get("message") if isinstance(err, dict) else str(err)
+        partial_reply = str(body.get("reply", "") or "")
+        partial_calls = body.get("tool_calls") or []
+        if partial_reply or partial_calls:
+            # D-M7: persist the partial result (reply/tool_calls) into history
+            # instead of discarding it wholesale on turn.failed.
+            # §2.4: a card captured before the failing tool still lands here.
+            try:
+                rolled = _save_assistant(ctx, cid, partial_reply or "（本轮部分完成）", [], question_request=question)
+            except Exception:
+                rolled = _remove_last_user_turn(ctx, cid, content) or saved
+        else:
+            # Pure-failure rollback: user turn is removed, so any card dies
+            # with it (the frontend clears activeQuestion on failure).
+            rolled = _remove_last_user_turn(ctx, cid, content) or saved
+        return {"ok": False, "error": msg or "智能体返回错误。", "conversation": rolled, "tool_calls": partial_calls, "reply": partial_reply, "question_request": question}
+
+    reply = str(body.get("reply", "") or "")
+    tool_calls = body.get("tool_calls") or []
+    pending = body.get("pending_interaction")
+    created_ids: list[str] = []
+    touched: list[str] = []
+    for tc in tool_calls:
+        args = tc.get("args") if isinstance(tc, dict) else {}
+        wid = schema.clean_str((args or {}).get("wid", ""), 96) if isinstance(args, dict) else ""
+        name = tc.get("name", "") if isinstance(tc, dict) else ""
+        if tc.get("ok") and name == "create_wallpaper":
+            # data.wid is in the tool result details, not args; fetch via list fallback below.
+            pass
+        if wid:
+            touched.append(wid)
+    # Works created during this turn = new ids vs snapshot.
+    created_ids = []
+    try:
+        after_ids = [i["id"] for i in pipeline.get(ctx, "list", {}).get("items", [])]
+    except Exception:
+        after_ids = []
+    created_ids = [w for w in after_ids if w not in before_ids]
+    touched = list(dict.fromkeys(touched + created_ids))
+    # Persist assistant reply exactly once (card backfilled inside).
+    saved2 = _save_assistant(ctx, cid, reply or "（已处理）", touched, question_request=question)
+    if question is not None:
+        # Reflect the persisted backfill (turn_id/created_at) in the response.
+        for m in reversed(saved2.get("messages") or []):
+            if isinstance(m, dict) and isinstance(m.get("question_request"), dict):
+                question = m["question_request"]
+                break
+    view = None
+    primary = touched[-1] if touched else (pending.get("work_id") if isinstance(pending, dict) else None)
+    if primary:
+        try:
+            view = pipeline.build_view(ctx, primary)
+        except Exception:
+            view = None
+    return {
+        "ok": True,
+        "reply": reply,
+        "tool_calls": tool_calls,
+        "pending_interaction": pending,
+        # §2.3: key always present (None when absent) so frontend destructuring
+        # never breaks; parallel to pending_interaction, never merged.
+        "question_request": question,
+        "created_work_ids": created_ids,
+        "touched_work_ids": touched,
+        "conversation": saved2,
+        "view": view,
+    }

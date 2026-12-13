@@ -252,6 +252,7 @@ def create_server(port: int, sources: list[Path], packages: list[Path], *, data_
         instance.server_close()
         raise
     instance.studio = ctx
+    ctx.port = instance.server_port
     return instance
 
 
