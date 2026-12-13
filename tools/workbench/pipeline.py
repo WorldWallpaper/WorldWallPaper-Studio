@@ -1219,11 +1219,37 @@ def build_summary(ctx, wid: str) -> dict:
         tok = synced_tok
     sha = rec["delivery"].get("sha", "")
     checks = {m: delivery_checks.report(ctx, sha, m) for m in ("simulator", "device")} if sha else {}
+    # Advance guard (regression-fixed): demo must advance too, but only on
+    # a genuine passed report produced in THIS session for THIS delivery.
+    # The browser fixture seeds ctx.data/checks/<sha>/simulator/result.json
+    # with passed rows for sample packages; trusting those made upload
+    # jump straight to tagging before the user could play the package.
+    # Gate: the passed report's mtime must be >= the delivery file mtime
+    # (a report written before this package was uploaded cannot count),
+    # and a failed device result blocks. Non-demo keeps prior semantics.
+    # Gate alignment with _advance_to_tagging_if_ready (sim OR device OR
+    # manual-override passed): either mode's fresh passed report counts.
+    # Freshness (demo only): report mtime >= delivery mtime, per mode.
+    def _fresh_passed(mode: str) -> bool:
+        if checks.get(mode, {}).get("status") != "passed":
+            return False
+        if not ctx.demo:
+            return True
+        _rep = ctx.data / "checks" / sha / mode / "result.json"
+        _del = resolve_bundle_path(ctx, rec["delivery"].get("path", ""))
+        try:
+            return _del is not None and _rep.is_file() and _rep.stat().st_mtime >= _del.stat().st_mtime
+        except OSError:
+            return False
+
+    _override_ok = (rec["delivery"].get("manual_override") or {}).get("status") == "passed"
+    _advance_ok = _fresh_passed("simulator") or _fresh_passed("device") or _override_ok
     if (
         sha
         and rec["stage"] == "implementation"
         and rec["jobs"]["build"].get("status") != "running"
-        and checks.get("simulator", {}).get("status") == "passed"
+        and _advance_ok
+        and not checks.get("device", {}).get("status") == "failed"
     ):
         _advance_to_tagging_if_ready(ctx, wid, sha)
         rec, tok = load_record(ctx, wid)
@@ -1300,7 +1326,55 @@ def build_view(ctx, wid: str) -> dict:
     }
 
 
+def _assert_build_ready(ctx, wid: str, rec: dict, *, source: str) -> None:
+    """Phase A gate sink (FINAL §3/D2): the four build gates live HERE so
+    every launch path (agent tool, drain/chat, approve-concept,
+    resolve-interaction) is judged identically — the tool layer keeps
+    its own fast-fail copies for better model-facing hints.
+
+    Callers that have just obtained human approval set
+    rec["stage"]="implementation" BEFORE calling (approve-concept does),
+    which is the approval evidence: a still-"concept" record with a
+    pending approve-concept card, or with no plan_digest-matching main
+    concept, is refused no matter who asks.
+    """
+    # Drain path exception: drain_pending_queue pops the head opinion
+    # after dispatch, so at launch time the queue still contains the
+    # very item being executed. That caller passes _drain_head and the
+    # queue check below only requires the queue be exactly that head.
+    drain_head = rec.pop("_drain_head_id", None)
+    queue = rec.get("pending_queue") or []
+    if drain_head:
+        queue = [q for q in queue if q.get("id") != drain_head]
+    if queue:
+        raise Conflict("存在未处理的排队意见，先处理或撤回排队消息后再启动实施。")
+    stage = rec.get("stage", "")
+    # tagging is post-approval (a work only reaches it via a built,
+    # checked package), so implementation iterations from tagging are
+    # legitimate launches. planning has no concept approval yet.
+    if stage not in ("concept", "implementation", "tagging"):
+        raise Conflict(f"当前阶段 {stage} 不能启动实施；需先确认规划、生成概念图并确认概念图。")
+    if stage == "concept":
+        pend = derive_pending_interactions(ctx, wid, rec, None)
+        if any(p.get("kind") == "approve-concept" for p in pend):
+            raise Conflict("概念图等待用户确认，不能代为确认启动实施。")
+        has_main = any(
+            c.get("role") == "概念图" and c.get("plan_digest") == rec.get("plan_digest")
+            and bool(c.get("image"))
+            for c in rec.get("concepts") or []
+        )
+        if not has_main:
+            raise Conflict("尚无与当前 plan_digest 匹配的概念图，不能启动实施。")
+    # implementation/tagging stages ARE the approval evidence: only the
+    # human approve-concept paths (which set implementation before
+    # calling) and this launcher itself put a record there. Re-checking
+    # concept existence here would block legitimate revision iterations
+    # whose plan_digest intentionally moved on; asset-digest binding is
+    # Phase B (FINAL §3/D2).
+
+
 def _launch_build_worker(ctx, wid: str, rec: dict, note: str = "", thread_id: str = "") -> tuple[dict, str]:
+    _assert_build_ready(ctx, wid, rec, source="launch")
     key = uuid4().hex
     snap = copy.deepcopy(rec)
     prev_worktree = rec.get("jobs", {}).get("build", {}).get("worktree", "")
@@ -1513,6 +1587,10 @@ def _normalize_conversation(raw: dict, *, default_workspace_id: str = "") -> dic
             # schema normalization must not drop it or refresh recovery loses
             # the unanswered card.
             **({"question_request": m["question_request"]} if isinstance(m.get("question_request"), dict) else {}),
+            # Phase A (FINAL §4.9): preserve the stable client key so a
+            # lost-response retry dedupes instead of double-writing.
+            **({"client_request_id": schema.clean_str(m.get("client_request_id", ""), 120)}
+               if m.get("client_request_id") else {}),
         })
     return {
         "id": cid,
@@ -1724,7 +1802,16 @@ def derive_pending_interactions(ctx, wid: str, rec: dict, checks: dict | None) -
         checks = {m: delivery_checks.report(ctx, sha, m) for m in ("simulator", "device")}
     out: list[dict] = []
     def add(kind, title, endpoint, options, payload=None, risk=False):
-        iid = f"{wid}:{kind}:v{version}:{stage}"
+        # Phase A (FINAL §5/A2): two pending preference proposals on the
+        # same version used to share one interactionId, so
+        # _interaction_for confirmed the first match. Proposal cards now
+        # embed their proposal_id.
+        suffix = ""
+        if kind == "proposal-approval":
+            pid = (payload or {}).get("proposal_id", "") or ""
+            if pid:
+                suffix = f":{pid}"
+        iid = f"{wid}:{kind}:v{version}:{stage}{suffix}"
         out.append({
             "interactionId": iid,
             "kind": kind,
@@ -1885,7 +1972,16 @@ def drain_pending_queue(ctx, wid: str, *, preferred_thread_id: str = ""):
             else:
                 CONCEPT_POOL.submit(_run_concept_generation, ctx, wid, rec2["plan_digest"], ["概念图"], message, tid, mid)
         elif eff_scope == "implementation":
-            _launch_build_worker(ctx, wid, rec2, note=message, thread_id=thread_id)
+            # Phase A gate sink: pop-after-dispatch means the head item is
+            # still queued at launch; mark it so _assert_build_ready only
+            # blocks on OTHER unhandled opinions.
+            rec2["_drain_head_id"] = item_id
+            try:
+                _launch_build_worker(ctx, wid, rec2, note=message, thread_id=thread_id)
+            except Exception:
+                dispatched = False
+            finally:
+                rec2.pop("_drain_head_id", None)
         else:
             tid, mid = chat_threads.start_turn(rec2, "tagging", user_text=message, thread_id=thread_id, initial_step=(("已挂载技能快照：" + ", ".join(skill_refs) + "\n") if skill_refs else "") + "处理排队意见，读取标签调整要求…", work_id=wid, skill_refs=skill_refs, attachments=attachments)
             save_record(path, rec2)
@@ -2715,6 +2811,14 @@ def post(ctx, route: str, data: dict):
             if route == "approve-concept" and not any(c["role"] == "概念图" for c in current):
                 raise PipelineError("请等待概念图生成完成（或手动上传一张概念图）后再启动编码实施。")
             note = schema.clean_str(data.get("note", ""), 1600)
+            # Human approval has just been given here: mark implementation
+            # as the approval evidence BEFORE the gate sink judges, so a
+            # concept-stage record reaching the sink can only be an
+            # unapproved launch (tool/chat/drain) and is refused. The
+            # unaudited "rebuild" route keeps concept stage and is judged
+            # by the same sink (pending approve-concept or no main -> refuse).
+            if route == "approve-concept":
+                rec["stage"] = "implementation"
             _launch_build_worker(ctx, wid, rec, note=note)
             return build_view(ctx, wid)
 
@@ -2983,6 +3087,9 @@ def post(ctx, route: str, data: dict):
                 current = [c for c in rec["concepts"] if c["plan_digest"] == rec["plan_digest"]]
                 if not any(c["role"] == "概念图" for c in current):
                     raise PipelineError("请等待概念图生成完成（或手动上传一张概念图）后再启动编码实施。")
+                # Human approval just given: implementation stage is the
+                # evidence the gate sink accepts (see direct route above).
+                rec["stage"] = "implementation"
                 _launch_build_worker(ctx, wid, rec, note=note)
                 return build_view(ctx, wid)
             if endpoint.endswith("manual-override"):

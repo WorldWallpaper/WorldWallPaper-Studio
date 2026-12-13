@@ -559,6 +559,52 @@ class WorkbenchPipelineV2Test(unittest.TestCase):
         rec, _ = pipeline.load_record(self.ctx, "qedit_cat")
         self.assertEqual(rec["pending_queue"][0]["message"], "原意见")
 
+    def test_demo_advance_requires_fresh_passed_report(self):
+        # Regression (DeepSeek review): demo advance must not trust a
+        # pre-seeded passed report written before this delivery existed;
+        # it must advance once a fresh passed report lands after upload.
+        import base64 as _b64
+        import os as _os
+        import time as _time
+        from unittest.mock import patch as _patch
+        from workbench import delivery_checks as _dc
+        wid = "demo_advance_cat"
+        created = pipeline.create_from_idea(self.ctx, "推进守卫测试猫", wid)
+        detail = pipeline.get(self.ctx, "detail", {"id": wid})
+        pipeline.post(self.ctx, "approve-plan", {"id": wid, "token": detail["token"]})
+        detail = pipeline.get(self.ctx, "detail", {"id": wid})
+        pipeline.post(self.ctx, "upload-concept", {"id": wid, "token": detail["token"], "role": "概念图", "content": sample_png_data_url()})
+        detail = pipeline.get(self.ctx, "detail", {"id": wid})
+        pipeline.post(self.ctx, "approve-concept", {"id": wid, "token": detail["token"]})
+        sample_pkg = (self.root / "samples" / "cloud_cat.wwp.webp").read_bytes()
+        detail = pipeline.get(self.ctx, "detail", {"id": wid})
+        impl = pipeline.post(self.ctx, "upload-package", {
+            "id": wid, "token": detail["token"], "content": _b64.b64encode(sample_pkg).decode("ascii"),
+        })
+        self.assertEqual(impl["stage"], "implementation")
+        sha = impl["delivery"]["sha"] if "delivery" in impl else None
+        rec, _ = pipeline.load_record(self.ctx, wid)
+        sha = rec["delivery"]["sha"]
+        # (1) no report at all -> stays implementation
+        self.assertEqual(pipeline.build_view(self.ctx, wid)["record"]["stage"], "implementation")
+        # (2) stale passed report (mtime before delivery) -> still implementation
+        rep_dir = self.data / "checks" / sha / "simulator"
+        rep_dir.mkdir(parents=True, exist_ok=True)
+        deliv_path = self.data / rec["delivery"]["path"]
+        stale = deliv_path.stat().st_mtime - 10
+        (rep_dir / "result.json").write_text(json.dumps(
+            {"sha": sha, "mode": "simulator", "status": "passed", "run": "stale", "at": stale},
+            ensure_ascii=False), encoding="utf-8")
+        _os.utime(rep_dir / "result.json", (stale, stale))
+        self.assertEqual(pipeline.build_view(self.ctx, wid)["record"]["stage"], "implementation")
+        # (3) fresh passed report (mtime after delivery) -> tagging
+        fresh_t = deliv_path.stat().st_mtime + 5
+        (rep_dir / "result.json").write_text(json.dumps(
+            {"sha": sha, "mode": "simulator", "status": "passed", "run": "fresh", "at": fresh_t},
+            ensure_ascii=False), encoding="utf-8")
+        _os.utime(rep_dir / "result.json", (fresh_t, fresh_t))
+        self.assertEqual(pipeline.build_view(self.ctx, wid)["record"]["stage"], "tagging")
+
     def test_d_h1_drain_after_task_finish(self):
         pipeline.create_from_idea(self.ctx, "排空接线猫", "drain2_cat")
         self._inject_queue("drain2_cat", msg="请调整规划：增加昼夜光影", qid="q_drain2")

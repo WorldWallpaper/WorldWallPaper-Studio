@@ -394,21 +394,28 @@ def _attachment_refs(attachments) -> list[dict]:
     return out
 
 
-def _save_turn(ctx, cid: str, content: str, work_id: str, skill_refs, attachments) -> dict:
+def _save_turn(ctx, cid: str, content: str, work_id: str, skill_refs, attachments, client_request_id: str = "") -> dict:
     # Persist user message without workflow decisions: no classification, no routing.
     # M5(2): idempotent retry — a failed turn's user message is removed by
     # _remove_turn on failure (see post), and a content+at retry dedupe here
     # prevents double-write if the frontend resends after a lost response.
+    # Phase A (FINAL §5/A5): when the frontend sends a stable
+    # client_request_id, dedupe on (cid, client_request_id) instead of
+    # last-message text matching, so a lost-response retry reuses the one
+    # persisted user turn while same-text/different-key sends stay two turns.
     path = pipeline._conversation_file(ctx, cid)
     from .server import record_lock
     with record_lock(path):
         conv = pipeline.load_conversation(ctx, cid)
         clean_content = schema.clean_str(content, 8000)
-        # Dedupe an exact retry of the immediately-preceding failed/absent turn:
-        # if the last user message has identical content and no assistant reply
-        # followed it, reuse it instead of appending a duplicate.
+        clean_req_id = schema.clean_str(client_request_id or "", 120)
         msgs = conv.get("messages") or []
-        if msgs and msgs[-1].get("role") == "user" and msgs[-1].get("content") == clean_content:
+        if clean_req_id:
+            for m in msgs:
+                if m.get("role") == "user" and m.get("client_request_id") == clean_req_id:
+                    return conv
+        elif msgs and msgs[-1].get("role") == "user" and msgs[-1].get("content") == clean_content:
+            # Legacy fallback: no client key supplied (old clients).
             return conv
         conv["messages"].append({
             "id": "cmsg_" + _uuid_lib.uuid4().hex[:8],
@@ -418,6 +425,7 @@ def _save_turn(ctx, cid: str, content: str, work_id: str, skill_refs, attachment
             "skill_refs": list(skill_refs or []),
             "attachments": schema.normalize_attachments(attachments or []),
             "at": schema.now_iso(),
+            **({"client_request_id": clean_req_id} if clean_req_id else {}),
         })
         # current_work_id follows explicit work_id only (UI recovery hint).
         if work_id:
@@ -450,7 +458,13 @@ def _remove_last_user_turn(ctx, cid: str, content: str) -> dict | None:
         return conv
 
 
-def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_request: dict | None = None) -> dict:
+def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_request: dict | None = None,
+                    work_id_hint: str = "") -> dict:
+    # Phase A (FINAL §4.8): the conversation current-work pointer only
+    # moves when it still equals this turn's submitted hint. A pointer the
+    # user changed mid-turn (switching works in another tab) is never
+    # stomped by a late assistant save; work_ids still land in
+    # referenced_work_ids.
     path = pipeline._conversation_file(ctx, cid)
     from .server import record_lock
     with record_lock(path):
@@ -478,8 +492,13 @@ def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_requ
             # just appended (post() reads it from the saved conversation).
         conv["messages"].append(msg)
         if work_ids:
-            conv["current_work_id"] = work_ids[-1]
-            conv["active_work_id"] = work_ids[-1]
+            # Pointer rule (FINAL §4.8): move the pointer only if it is
+            # unset or still equals this turn's hint; never stomp a
+            # pointer the user changed mid-turn.
+            current_pointer = conv.get("current_work_id") or ""
+            if not current_pointer or not work_id_hint or current_pointer == work_id_hint:
+                conv["current_work_id"] = work_ids[-1]
+                conv["active_work_id"] = work_ids[-1]
             refs = list(conv.get("referenced_work_ids") or [])
             for w in work_ids:
                 if w not in refs:
@@ -516,19 +535,43 @@ def post(ctx, route: str, data: dict):
         return {"ok": False, "error": str(exc)}
 
     work_id_hint = schema.clean_str(data.get("work_id", "") or data.get("current_work_id", ""), 96)
+    client_request_id = schema.clean_str(data.get("client_request_id", "") or "", 120)
     try:
-        saved = _save_turn(ctx, cid, content, work_id_hint, skill_refs, attachments)
+        saved = _save_turn(ctx, cid, content, work_id_hint, skill_refs, attachments,
+                           client_request_id=client_request_id)
     except ValueError as exc:
         # H4: oversized inline attachment etc. — return error envelope, do not 500.
         return {"ok": False, "error": str(exc)}
 
-    # Created works = wids present now but absent before this turn's tool calls.
-    # Snapshot before the prompt so the diff is exact (no guessing from args).
-    before_ids: set[str] = set()
-    try:
-        before_ids = {i["id"] for i in pipeline.get(ctx, "list", {}).get("items", [])}
-    except Exception:
-        before_ids = set()
+    # Phase A (FINAL §5/A5): if this client_request_id already has a
+    # persisted assistant reply (lost-response retry), short-circuit and
+    # return the stored turn instead of re-invoking Pi.
+    if client_request_id:
+        msgs_now = saved.get("messages") or []
+        for idx, m in enumerate(msgs_now):
+            if m.get("role") == "user" and m.get("client_request_id") == client_request_id:
+                saved_conv = saved
+                for later in msgs_now[idx + 1:]:
+                    if later.get("role") == "assistant":
+                        return {
+                            "ok": True,
+                            "reply": later.get("content", ""),
+                            "tool_calls": [],
+                            "pending_interaction": None,
+                            "question_request": later.get("question_request"),
+                            "created_work_ids": [],
+                            "touched_work_ids": [],
+                            "conversation": saved_conv,
+                            "view": None,
+                            "deduped": True,
+                        }
+                break
+
+    # Phase A (FINAL §5/A2): created/touched attribution now comes from
+    # whitelisted tool-result receipts on each tool_call record (see
+    # below). The old whole-library before/after diff is deleted: under
+    # concurrency it attributed another conversation's new works to this
+    # turn and moved this conversation's pointer onto them.
     if not _ensure_sidecar(ctx):
         detail = _SIDECAR_LAST_ERROR or "sidecar 进程未正常启动"
         rolled = _remove_last_user_turn(ctx, cid, content) or saved
@@ -601,27 +644,31 @@ def post(ctx, route: str, data: dict):
     reply = str(body.get("reply", "") or "")
     tool_calls = body.get("tool_calls") or []
     pending = body.get("pending_interaction")
+    # Phase A (FINAL §5/A2): attribution from tool-result receipts.
+    # The sidecar observe record now carries a whitelisted receipt
+    # (wid/created/job_id/version) extracted from the Python envelope;
+    # falls back to args.wid for older sidecar builds. Read-only and
+    # failed calls never claim creation; only an explicit receipt
+    # created=true (create_wallpaper on a fresh slug) counts.
     created_ids: list[str] = []
     touched: list[str] = []
     for tc in tool_calls:
-        args = tc.get("args") if isinstance(tc, dict) else {}
-        wid = schema.clean_str((args or {}).get("wid", ""), 96) if isinstance(args, dict) else ""
-        name = tc.get("name", "") if isinstance(tc, dict) else ""
-        if tc.get("ok") and name == "create_wallpaper":
-            # data.wid is in the tool result details, not args; fetch via list fallback below.
-            pass
-        if wid:
-            touched.append(wid)
-    # Works created during this turn = new ids vs snapshot.
-    created_ids = []
-    try:
-        after_ids = [i["id"] for i in pipeline.get(ctx, "list", {}).get("items", [])]
-    except Exception:
-        after_ids = []
-    created_ids = [w for w in after_ids if w not in before_ids]
+        if not isinstance(tc, dict):
+            continue
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        wid = schema.clean_str((args or {}).get("wid", ""), 96)
+        receipt = tc.get("receipt") if isinstance(tc.get("receipt"), dict) else {}
+        rwid = schema.clean_str(receipt.get("wid", "") or "", 96)
+        if tc.get("ok") and receipt.get("created") is True and rwid:
+            created_ids.append(rwid)
+        eff_wid = rwid or wid
+        if tc.get("ok") and eff_wid:
+            touched.append(eff_wid)
+    created_ids = list(dict.fromkeys(created_ids))
     touched = list(dict.fromkeys(touched + created_ids))
     # Persist assistant reply exactly once (card backfilled inside).
-    saved2 = _save_assistant(ctx, cid, reply or "（已处理）", touched, question_request=question)
+    saved2 = _save_assistant(ctx, cid, reply or "（已处理）", touched,
+                             question_request=question, work_id_hint=work_id_hint)
     if question is not None:
         # Reflect the persisted backfill (turn_id/created_at) in the response.
         for m in reversed(saved2.get("messages") or []):

@@ -1,5 +1,18 @@
 // End-to-end Playwright verification of the dialog-converged v2 WorldWallpaper Workbench.
 // Path: 新对话立项 → 规划卡确认 → 概念图卡确认 → 实施卡测试 → 定稿卡（对话收敛方案 §7/§8）
+//
+// Canonical run (Phase A R4, WSL native — the ONLY supported shape):
+//   PYTHON=$PWD/.venv/bin/python WWP_AGENT_FAKE_MODEL=1 \
+//   WWP_AGENT_SIDECAR_PORT=<free-port> \
+//   WWP_CHROME=/tmp/wwp-auth-diagnostic/browsers/chromium_headless_shell-1255/chrome-headless-shell-linux64/chrome-headless-shell \
+//   /tmp/node-v22.21.1-linux-x64/bin/node tools/test_workbench_browser.cjs
+// Why native Linux node + .venv python: _find_node() skips *.exe by
+// design (agent_gateway.py:71-73), so a node.exe-driven run can never
+// spawn the sidecar (health check fails, gateway returns ok:false);
+// and bare 'python' lacks cryptography (wwp_preview.py:24 dies).
+// The Windows-node.exe shape is therefore documented-unsupported;
+// the guards below fail fast with that message instead of timing out
+// downstream at the confirm card.
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
@@ -21,10 +34,31 @@ async function main() {
     const evidence = process.env.WWP_EVIDENCE || data;
     await fs.mkdir(evidence, { recursive: true });
 
+    // Phase A R4: pin the WSL-native shape (see header). Resolution:
+    // explicit PYTHON must be a Linux binary with cryptography; the
+    // repo .venv is the default. node.exe (win32 platform) is rejected
+    // up front — _find_node() can never spawn the sidecar from there,
+    // so failing here beats a 30s confirm-card timeout downstream.
+    if (process.platform === 'win32') {
+        throw new Error(
+            '[browser-e2e] node.exe/win32 is unsupported for this harness: ' +
+            'agent_gateway._find_node() skips *.exe by design, so the sidecar ' +
+            'can never start. Re-run with a Linux node (e.g. /tmp/node-v22.21.1-linux-x64/bin/node) ' +
+            'and PYTHON=$PWD/.venv/bin/python — see the canonical command in this file header.',
+        );
+    }
+    const venvPython = path.join(root, '.venv', 'bin', 'python');
+    let pythonExe = process.env.PYTHON || venvPython;
+    try { await fs.access(pythonExe); } catch { pythonExe = venvPython; }
+    if (/\.exe$/i.test(pythonExe)) {
+        throw new Error(`[browser-e2e] PYTHON=${pythonExe} is a Windows binary; use the Linux .venv python (see header).`);
+    }
+    console.log(`[browser-e2e] python=${pythonExe} platform=${process.platform}`);
+
     const server = spawn(
-        process.env.PYTHON || 'python',
+        pythonExe,
         ['tools/wwp_preview.py', '--port', '0', '--no-open', '--demo-dir', data],
-        { cwd: root, stdio: ['ignore', 'pipe', 'inherit'] },
+        { cwd: root, stdio: ['ignore', 'pipe', 'inherit'], env: { ...process.env, WWP_AGENT_FAKE_MODEL: process.env.WWP_AGENT_FAKE_MODEL || '1' } },
     );
     let browser;
     try {
@@ -36,10 +70,27 @@ async function main() {
         assert.ok(base);
         assert.equal((await (await fetch(base + 'studio-api/session')).json()).demo, true);
 
-        browser = await chromium.launch({ channel: process.env.WWP_BROWSER || 'chrome' });
+        // Phase A R2: prefer an explicit executable (WWP_CHROME) so WSL
+        // runs do not depend on a system Chrome channel install; fall
+        // back to the chrome channel for developer machines.
+        browser = process.env.WWP_CHROME
+            ? await chromium.launch({ executablePath: process.env.WWP_CHROME, args: ['--no-sandbox'] })
+            : await chromium.launch({ channel: process.env.WWP_BROWSER || 'chrome' });
         const page = await browser.newPage({ viewport: { width: 1440, height: 940 }, locale: 'zh-CN' });
         const errors = [];
         page.on('pageerror', err => errors.push(err.message));
+        // Phase A R3 diagnostics: surface page console + failed requests
+        // so a send failure is visible in the log instead of a bare timeout.
+        page.on('console', (m) => { if (m.type() === 'error') console.log('[page]', m.text().slice(0, 300)); });
+        page.on('requestfailed', (r) => console.log('[reqfail]', r.url().slice(0, 160), r.failure()?.errorText));
+        page.on('response', async (r) => {
+            const u = r.url();
+            if (u.includes('agent_gateway') || u.includes('conversation-create')) {
+                let body = '';
+                try { body = (await r.text()).slice(0, 600); } catch {}
+                console.log('[resp]', r.status(), u.slice(0, 160), body.replace(/\n/g, ' '));
+            }
+        });
         page.setDefaultTimeout(25000);
         await page.addInitScript(() => {
             try { localStorage.setItem('wwp-active-work', ''); } catch {}
@@ -66,13 +117,53 @@ async function main() {
         //    Frontend no longer double-calls conversation-send + pipeline/chat.
         await page.goto(base + '#chat', { waitUntil: 'domcontentloaded' });
         const composer = page.locator('textarea').last();
-        await composer.fill('先讨论三个方向：雨夜城市、云端小猫、海边灯塔，哪种更治愈？');
+        // Start directly with the deterministic create bucket (R2: per-
+        // conversation fake script, FINAL §5/A1) instead of an
+        // exploration turn the fake model cannot answer.
+        // Phase A R3: instrument network sends so R01's "exactly one
+        // POST / one terminal" is asserted on the wire + server state,
+        // not on bubble text (the old !sending early-exit could go green
+        // on a never-dispatched turn).
+        const gatewayPosts = [];
+        page.on('request', (req) => {
+            if (req.url().includes('/agent_gateway/prompt') && req.method() === 'POST') gatewayPosts.push(req.url());
+        });
+        const sendText = 'WWP_FAKE_CREATE 做一张适合手机的雨夜城市动态壁纸，顶部给时钟留白，带陀螺仪视差';
+        await composer.fill(sendText);
         await page.getByRole('button', { name: '发送', exact: true }).last().click();
-        await page.waitForTimeout(2500);
-        await composer.fill('做一张适合手机的雨夜城市动态壁纸，顶部给时钟留白，带陀螺仪视差');
+        // Phase A R4: exact-count assertions (FINAL §5/A1 / R01).
+        // The dead window.__wwpGatewayPosts probe is gone; the wire
+        // counter above is now the single source. First send must be
+        // EXACTLY one POST reaching the gateway and exactly one
+        // server-persisted user turn — a fake-send regression (queued
+        // forever, zero POST) cannot slip through a >=1 check.
+        await page.waitForFunction(() => document.querySelectorAll('[data-confirm-card]').length > 0, { timeout: 30000 });
+        assert.equal(gatewayPosts.length, 1, `R01: expected exactly 1 gateway POST after first send, got ${gatewayPosts.length}`);
+        const countServerUsers = async () => {
+            const convList = await (await fetch(base + 'studio-api/pipeline/conversations')).json();
+            const items = convList.items || convList.conversations || [];
+            let n = 0;
+            for (const c of items) {
+                const detail = await (await fetch(base + `studio-api/pipeline/conversation?id=${encodeURIComponent(c.id)}`)).json();
+                const msgs = detail.messages || detail.conversation?.messages || [];
+                n += msgs.filter((m) => m.role === 'user' && (m.content || '').includes('WWP_FAKE_CREATE')).length;
+            }
+            return n;
+        };
+        assert.equal(await countServerUsers(), 1, 'R01: expected exactly 1 server user turn after first send');
+        console.log(`[browser-e2e] R01 first send: gatewayPosts=${gatewayPosts.length} serverUsers=1`);
+        // Same-text double-send: a second identical message must be a
+        // SECOND turn (distinct client_request_id), i.e. 2 POSTs and 2
+        // server user turns — not deduped into one by text matching.
+        await composer.fill(sendText);
         await page.getByRole('button', { name: '发送', exact: true }).last().click();
-        // work summary bar + confirm card appear after LLM creates + drafts
-        await page.locator('[data-confirm-card]').waitFor({ timeout: 30000 });
+        // authoritative check: wire count reaches 2 within the window
+        const deadline = Date.now() + 30000;
+        while (gatewayPosts.length < 2 && Date.now() < deadline) await page.waitForTimeout(500);
+        assert.equal(gatewayPosts.length, 2, `R01: expected exactly 2 gateway POSTs after same-text resend, got ${gatewayPosts.length}`);
+        const users2 = await countServerUsers();
+        assert.equal(users2, 2, `R01: expected exactly 2 server user turns after same-text resend, got ${users2}`);
+        console.log(`[browser-e2e] R01 same-text resend: gatewayPosts=${gatewayPosts.length} serverUsers=${users2}`);
         await page.screenshot({ path: path.join(evidence, 'chat_home.png') });
 
         // 4. Confirm plan via docked confirm card (input stays usable alongside)

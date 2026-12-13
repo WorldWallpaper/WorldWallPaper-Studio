@@ -70,11 +70,11 @@ await check('key tool parameters present', () => {
   assert.deepEqual(Object.keys(byName.list_wallpapers.parameters.properties).sort(), ['query', 'stage']);
   assert.deepEqual(Object.keys(byName.get_wallpaper.parameters.properties), ['wid']);
   assert.deepEqual(Object.keys(byName.create_wallpaper.parameters.properties).sort(), ['idea', 'initial_patch', 'references', 'skill_refs', 'suppress_auto_draft']);
-  assert.deepEqual(Object.keys(byName.revise_plan.parameters.properties).sort(), ['patch', 'reference_wids', 'wid']);
+  assert.deepEqual(Object.keys(byName.revise_plan.parameters.properties).sort(), ['expected_version', 'patch', 'reference_wids', 'wid']);
   assert.deepEqual(Object.keys(byName.draft_plan.parameters.properties).sort(), ['idea', 'instruction', 'reference_wids', 'wid']);
   assert.deepEqual(Object.keys(byName.generate_concept.parameters.properties).sort(), ['prompt', 'reference_wids', 'roles', 'wid']);
   assert.deepEqual(Object.keys(byName.build_wallpaper.parameters.properties).sort(), ['note', 'wid']);
-  assert.deepEqual(Object.keys(byName.revise_catalog.parameters.properties).sort(), ['patch', 'wid']);
+  assert.deepEqual(Object.keys(byName.revise_catalog.parameters.properties).sort(), ['expected_version', 'patch', 'wid']);
   assert.deepEqual(Object.keys(byName.draft_catalog.parameters.properties).sort(), ['instruction', 'wid']);
   assert.deepEqual(Object.keys(byName.run_checks.parameters.properties).sort(), ['mode', 'wid']);
   assert.deepEqual(Object.keys(byName.get_job_status.parameters.properties).sort(), ['job_id', 'wid']);
@@ -278,16 +278,76 @@ try {
     assert.equal(jsonBody.tool_calls[0].error_code, 'TOOL_UNAVAILABLE');
   });
 
-  // Cancel endpoint contract (no running turn -> cancelled:false, still 200).
+  // Cancel endpoint contract (R06, FINAL §5/A3): idle cancel must return
+  // cancelled:false and must NOT poison later prompts; a prompt sent
+  // right after the idle cancel succeeds normally.
   const cancelRes = await fetch(`${base}/agent/cancel`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ conversation_id: 'smoke-conv-1' }),
   });
   const cancelBody = await cancelRes.json();
-  await check('cancel endpoint reachable', () => {
+  await check('idle cancel returns cancelled:false without poisoning', () => {
     assert.equal(cancelRes.status, 200);
     assert.equal(cancelBody.ok, true);
+    assert.equal(cancelBody.cancelled, false);
+  });
+
+  const afterCancelRes = await fetch(`${base}/agent/prompt?format=json`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ conversation_id: 'smoke-conv-1', message: '取消后新发一轮' }),
+  });
+  const afterCancelBody = await afterCancelRes.json();
+  await check('prompt after idle cancel succeeds (no poisoned fatal)', () => {
+    assert.equal(afterCancelRes.status, 200);
+    assert.ok(!afterCancelBody.error, `expected success, got ${JSON.stringify(afterCancelBody.error)}`);
+    assert.equal(afterCancelBody.tool_calls.length, 1);
+    assert.equal(afterCancelBody.tool_calls[0].name, 'list_wallpapers');
+  });
+
+  // R06 + R3 followUp isolation: same-conversation prompts submitted
+  // together serialize through the registry queue (the second arrives
+  // while the first streams -> Pi followUp path). Each NDJSON stream
+  // must carry exactly its own one tool call and its own text tail —
+  // no tool result may cross between the two turns.
+  await check('concurrent same-conversation prompts stay isolated (followUp)', async () => {
+    const mk = (msg) => fetch(`${base}/agent/prompt`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/x-ndjson' },
+      body: JSON.stringify({ conversation_id: 'smoke-conv-1', message: msg }),
+    }).then((r) => r.text()).then((t) => t.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+    const streamA = mk('并发甲');
+    // stagger so B is submitted while A is mid-turn (followUp entry)
+    await new Promise((r) => setTimeout(r, 50));
+    const streamB = mk('并发乙');
+    const [a, b] = await Promise.all([streamA, streamB]);
+    for (const lines of [a, b]) {
+      assert.equal(lines.at(-1).type, 'done');
+      assert.equal(lines.at(-1).tool_calls.length, 1, `expected exactly 1 tool call, got ${JSON.stringify(lines.at(-1).tool_calls)}`);
+      assert.equal(lines.at(-1).tool_calls[0].name, 'list_wallpapers');
+      // each stream's tool.started/tool.completed belong to its own turn
+      assert.equal(lines.filter((l) => l.type === 'tool.started').length, 1);
+      assert.equal(lines.filter((l) => l.type === 'tool.completed').length, 1);
+    }
+    // tool_call_ids must not be shared across the two turns
+    const idA = a.at(-1).tool_calls[0].tool_call_id;
+    const idB = b.at(-1).tool_calls[0].tool_call_id;
+    assert.ok(idA && idB, 'both turns carry tool_call_id');
+    assert.notEqual(idA, idB);
+  });
+
+  // R06: cancel of a never-seen conversation is a clean false.
+  await check('cancel unknown conversation returns cancelled:false', async () => {
+    const res = await fetch(`${base}/agent/cancel`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ conversation_id: 'smoke-never-seen' }),
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.ok, true);
+    assert.equal(body.cancelled, false);
   });
 
   // Tool execute direct: Python down -> structured error, never throws.

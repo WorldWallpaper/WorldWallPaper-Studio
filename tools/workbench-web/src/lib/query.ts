@@ -197,7 +197,14 @@ export function useLiveDetail(wid: string) {
 
 export function adoptDetail(queryClient: QueryClient, next: WpDetail): void {
   if (!next || typeof next !== "object" || !("token" in next) || !(next as any).id) return;
-  queryClient.setQueryData(queryKeys.detail((next as any).id), next);
+  // Two-click confirm-card fix: fingerprint-identical adopts keep the cached
+  // reference (same rule as fetchAndAdoptDetail). Without this, every
+  // interaction-draft response adopted a brand-new detail object, swapping
+  // `view` in ChatView and remounting ConfirmCard mid-gesture (selectedIndex
+  // / explicitPicked reset), which swallowed the first of the contractual
+  // select-then-submit double click.
+  const cached = queryClient.getQueryData<WpDetail>(queryKeys.detail((next as any).id));
+  queryClient.setQueryData(queryKeys.detail((next as any).id), detailStructuralSharing(cached, next));
   void queryClient.invalidateQueries({ queryKey: queryKeys.pipelineList });
   void queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
 }

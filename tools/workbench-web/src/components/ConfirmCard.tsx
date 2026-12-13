@@ -89,8 +89,22 @@ export function ConfirmCard({
   // the parent token never goes stale (otherwise submit always Conflict).
   // Local note/selectedIndex are NOT reset from the response, so in-flight
   // typing/selection is never rolled back.
+  //
+  // IMPORTANT (two-click fix): the debounced draft save must only fire
+  // once the user has actually picked something (explicitPicked). The
+  // effect previously fired on mount (selectedIndex initialised to 0),
+  // which POSTed interaction-draft ~600ms later; its refreshView()
+  // adopted a fresh detail object, replacing `view`/`firstPending` in the
+  // parent (ChatView, no key on this component) and remounting the card.
+  // The remount reset selectedIndex/explicitPicked mid-gesture, so the
+  // Playwright/double-click sequence's first click was swallowed and the
+  // second click landed while submitting/disabled (button disabled +
+  // detached). Gating on explicitPicked keeps the card idle until a real
+  // pick, while submit() still flushes the draft synchronously before
+  // resolve-interaction, so no draft is lost.
   const draftTimer = useRef<number | undefined>(undefined);
   useEffect(() => {
+    if (!explicitPicked) return;
     const t = window.setTimeout(() => {
       postJson<WpDetail>("pipeline/interaction-draft", {
         id: view.id,
@@ -108,7 +122,7 @@ export function ConfirmCard({
     draftTimer.current = t;
     return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [note, selectedIndex, interaction.interactionId, view.id, refreshView]);
+  }, [note, selectedIndex, explicitPicked, interaction.interactionId, view.id, refreshView]);
 
   const submit = useCallback(
     async (optId: string, optKind: string) => {
@@ -304,7 +318,15 @@ export function ConfirmCard({
               onClick={(e) => {
                 enteredRef.current = true;
                 (e.currentTarget as HTMLButtonElement).focus({ preventScroll: true });
-                if (!isSel) {
+                // Two-click contract: a click submits ONLY an option the user
+                // explicitly picked earlier. The roving anchor starts on
+                // option 0, so before any pick isSel is true for index 0 yet
+                // it is NOT explicit — clicking it must select (pick), not
+                // submit. Previously the first click on the default-selected
+                // first option submitted immediately (and a second click
+                // then hung on the detached locator), while clicking any
+                // other option correctly took two clicks.
+                if (!explicitPicked || !isSel) {
                   setExplicitPicked(true);
                   setSelectedIndex(idx);
                 } else submit(opt.id, opt.kind);

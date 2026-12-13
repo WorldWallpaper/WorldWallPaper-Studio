@@ -58,6 +58,17 @@ class WorkbenchEvolutionTest(unittest.TestCase):
         # Fixture via internal API (no user-facing pipeline/create route).
         created = pipeline.create_from_idea(self.server.studio, "日式木版画暮色渡轮水面", "ferry_demo")
         self.assertEqual(created["id"], "ferry_demo")
+        # Phase A R2: this revision launches implementation work, so the
+        # fixture must sit in a legitimately approved stage (the build
+        # gate sink refuses planning-stage launches). Advance it the way
+        # a human approval would: planning -> concept is not enough, the
+        # approve-concept path sets implementation as its evidence.
+        _ctx = self.server.studio
+        _path = pipeline.wallpaper_file(_ctx, "ferry_demo")
+        with pipeline.record_lock(_path):
+            _rec, _ = pipeline.load_record(_ctx, "ferry_demo")
+            _rec["stage"] = "implementation"
+            pipeline.save_record(_path, _rec)
 
         prompt = (
             "风格过于单调了，改成卡纸层叠的效果（仅动效，美术风格不变），"

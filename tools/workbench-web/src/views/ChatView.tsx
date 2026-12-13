@@ -239,6 +239,11 @@ export function ChatView({
   }
 
   function restoreOutboxFor(cid: string | null) {
+    // Phase A (FINAL §5/R2-D3): merge per-bucket instead of replacing the
+    // single global localTurns array. Switching conversation used to wipe
+    // the previous bucket's queued bubbles (they became queued-paused and
+    // pumpQueue could no longer see them).
+    const targetBucket = bucketOf(cid);
     const restored = readOutbox<LocalTurn>(outboxKeyFor(cid)).map((t) => {
       if (t.status === "sending" || t.status === "awaiting") {
         return { ...t, status: "unknown" as TurnStatus, unknownNote: "上次发送结果未确认（刷新中断）" };
@@ -246,7 +251,11 @@ export function ChatView({
       if (t.status === "queued") return { ...t, status: "queued-paused" as TurnStatus };
       return t;
     });
-    commitTurns(restored, outboxKeyFor(cid));
+    const current = useChatStore.getState().localTurns;
+    const others = current.filter((t) => bucketOf(t.convId) !== targetBucket);
+    // Preserve in-memory order: other buckets first (unchanged), restored bucket appended.
+    const merged = [...others, ...restored];
+    commitTurnsToStore(merged, outboxKeyFor(cid));
   }
 
   const focusComposerEnd = useCallback(() => {
@@ -592,10 +601,21 @@ export function ChatView({
   }
 
   function pumpQueue() {
+    // Phase A (FINAL §3 R2-D3): bucket-scoped pump. The previous global
+    // inflight check let any bucket's sending turn block every other
+    // bucket; now each bucket (conversation) pumps independently.
     const list = useChatStore.getState().localTurns;
-    if (list.some((t) => t.status === "sending" || t.status === "awaiting")) return;
-    const nextTurn = list.find((t) => t.status === "queued");
-    if (nextTurn) void dispatchTurn(nextTurn.localId);
+    const queued = list.filter((t) => t.status === "queued");
+    for (const nextTurn of queued) {
+      const bucket = bucketOf(nextTurn.convId);
+      const inflight = list.some(
+        (t) => bucketOf(t.convId) === bucket && (t.status === "sending" || t.status === "awaiting"),
+      );
+      if (!inflight) {
+        void dispatchTurn(nextTurn.localId);
+        break;
+      }
+    }
   }
 
   function scrollElCentered(el: HTMLElement | null) {
@@ -776,7 +796,14 @@ export function ChatView({
   async function dispatchTurn(localId: string) {
     const turn0 = useChatStore.getState().localTurns.find((t) => t.localId === localId);
     if (!turn0) return;
+    // Phase A (FINAL §5/A1): claim queued->sending synchronously, before
+    // any await, via patchTurn. The previous flow dispatched a turn
+    // already marked "sending" which this guard then rejected (fake send).
+    // Also accept queued-paused here ONLY as an internal entry from
+    // reconcile/manualDispatch, which flip it to queued first; a stray
+    // queued-paused must still go through manualDispatch.
     if (turn0.status === "sending" || turn0.status === "awaiting") return;
+    if (turn0.status !== "queued" && turn0.status !== "queued-paused") return;
     if (dispatchLockRef.current) return;
     if (dispatchedIdsRef.current.has(localId)) return;
     dispatchLockRef.current = true;
@@ -828,6 +855,10 @@ export function ChatView({
         {
           conversation_id: cid,
           workspace_id: workspaceRef.current?.workspace_id || "",
+          // Phase A (FINAL §5/A5): send the stable client key so the
+          // gateway can dedupe a lost-response retry (same key+text =
+          // one server turn; different key = a new turn even for same text).
+          client_request_id: turn.clientRequestId || turn.localId,
           message: turn.text,
           work_id: turn.workId || activeWidRef.current,
           current_work_id: turn.workId || activeWidRef.current,
@@ -872,7 +903,11 @@ export function ChatView({
       convId: convIdRef.current || null,
       workId: activeWidRef.current || wid || "",
       at: input.at ?? Date.now(),
-      status: inflight ? "queued" : "sending",
+      // Phase A (FINAL §5/A1): always insert as queued. The old
+      // "sending when idle" fast-path made afterOptimisticInsert dispatch
+      // a turn that dispatchTurn then rejected as already-sending
+      // (the first-message fake-send bug).
+      status: "queued",
       answerPresent: input.answerPresent,
       questionId: input.questionId,
       fromServerQueue: input.fromServerQueue,
@@ -896,7 +931,11 @@ export function ChatView({
     stickBottomRef.current = true;
     setStickBottom(true);
     setUnreadBelow(0);
-    if (turn.status === "sending") void dispatchTurn(turn.localId);
+    // Phase A (FINAL §5/A1): single dispatch entry. insertTurn now always
+    // lands as queued; pumpQueue synchronously claims it. Never call
+    // dispatchTurn directly from here (it would bypass the queue claim).
+    void turn;
+    pumpQueue();
   }
 
   function submitComposer() {
@@ -1025,7 +1064,9 @@ export function ChatView({
       return;
     }
     // Confirmed absent: resend the same snapshot (§7.4 F1 same path).
-    patchTurn(turn.localId, { status: "queued-paused" });
+    // Phase A (FINAL §5/A1): go through queued + dispatchTurn claim;
+    // dispatchedIdsRef was cleared on failure so the claim can proceed.
+    patchTurn(turn.localId, { status: "queued" });
     await dispatchTurn(turn.localId);
   }
 
@@ -1387,7 +1428,9 @@ export function ChatView({
   const cardAnswerInflight = Boolean(
     activeQuestion && localTurns.some((t) => t.questionId === activeQuestion.question.question_id && ["sending", "awaiting", "queued"].includes(t.status))
   );
-  const heroOnly = worksQuery.isSuccess && works.length === 0 && !view && !wid;
+  // Phase A (FINAL §5/A1): heroOnly hides the sidebar when there are no
+  // works, but an existing exploration conversation must stay reachable.
+  const heroOnly = worksQuery.isSuccess && works.length === 0 && !view && !wid && conversations.length === 0 && !convId;
 
   // §8.1 anchor: a fresh pending interaction announces itself in the timeline.
   useEffect(() => {
@@ -2184,6 +2227,7 @@ export function ChatView({
                 </p>
               ) : null}
               <ConfirmCard
+                key={firstPending.interactionId}
                 interaction={firstPending}
                 view={view!}
                 catalog={firstPending.kind === "confirm-catalog" ? view!.record.catalog : undefined}

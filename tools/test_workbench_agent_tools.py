@@ -627,6 +627,89 @@ class AgentToolsTest(unittest.TestCase):
         c = self.post("propose_preferences", {"wid": wid, "patches": {"attributes": {"mood": "安静治愈"}}})["data"]["proposal_id"]
         self.assertEqual(len({a, b, c}), 3)
 
+    # --- Phase A (FINAL §5/A2): attribution receipts, expected_version,
+    # proposal interactionId uniqueness, gateway pointer + dedupe ---
+
+    def test_phaseA_create_receipt_created_flag(self):
+        # explicit_id gives a deterministic slug so reuse is testable
+        # (Chinese ideas take the random wp_<hex> branch by design).
+        first = self.post("create_wallpaper", {"idea": "归属回执测试", "explicit_id": "receipt_cat"})
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(first["data"]["created"])
+        wid = first["data"]["wid"]
+        second = self.post("create_wallpaper", {"idea": "归属回执测试", "explicit_id": "receipt_cat"})
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["data"]["wid"], wid)
+        self.assertFalse(second["data"]["created"])
+
+    def test_phaseA_initial_patch_refused_on_existing_record(self):
+        wid = self._create("补丁拒绝测试", explicit_id="patch_refuse_cat")
+        before = self.post("get_wallpaper", {"wid": wid})["data"]
+        again = self.post("create_wallpaper", {
+            "idea": "补丁拒绝测试",
+            "explicit_id": "patch_refuse_cat",
+            "initial_patch": {"plan": {"title": "不该落盘的标题"}},
+        })
+        self.assertTrue(again["ok"], again)
+        self.assertTrue(again["data"]["patch_refused_existing"])
+        self.assertFalse(again["data"]["created"])
+        after = self.post("get_wallpaper", {"wid": wid})["data"]
+        self.assertEqual(after["plan"]["title"], before["plan"]["title"])
+        self.assertEqual(after["version"], before["version"])
+
+    def test_phaseA_expected_version_mismatch_rejected(self):
+        wid = self._create("乐观锁测试猫")
+        ok = self.post("revise_plan", {"wid": wid, "expected_version": 1,
+                                        "patch": {"attributes": {"mood": "清透呼吸"}}})
+        self.assertTrue(ok["ok"], ok)
+        self.assertEqual(ok["data"]["version"], 2)
+        stale = self.post("revise_plan", {"wid": wid, "expected_version": 1,
+                                          "patch": {"attributes": {"mood": "安静治愈"}}})
+        self.assertFalse(stale["ok"], stale)
+        self.assertEqual(stale["error"]["code"], "VERSION_CONFLICT")
+        # Legacy call without the field still works (backward compatible).
+        legacy = self.post("revise_plan", {"wid": wid, "patch": {"attributes": {"mood": "安静治愈"}}})
+        self.assertTrue(legacy["ok"], legacy)
+
+    def test_phaseA_proposal_interaction_ids_unique(self):
+        wid = self._create("提案卡唯一测试猫")
+        a = self.post("propose_preferences", {"wid": wid, "patches": {"attributes": {"mood": "清透呼吸"}}})["data"]["proposal_id"]
+        b = self.post("propose_preferences", {"wid": wid, "patches": {"plan": {"title": "新标题"}}})["data"]["proposal_id"]
+        rec, _ = pipeline.load_record(self.ctx, wid)
+        cards = [c for c in pipeline.derive_pending_interactions(self.ctx, wid, rec, None)
+                 if c["kind"] == "proposal-approval"]
+        self.assertEqual(len(cards), 2, cards)
+        iids = [c["interactionId"] for c in cards]
+        self.assertEqual(len(set(iids)), 2, iids)
+        self.assertIn(a, iids[0] + iids[1])
+        self.assertIn(b, iids[0] + iids[1])
+        # Each card resolves to its own proposal, not the first match.
+        for card in cards:
+            found = pipeline._interaction_for(rec, card["interactionId"], self.ctx, wid)
+            self.assertEqual(found["payload"]["proposal_id"], card["payload"]["proposal_id"])
+
+    def test_phaseA_gateway_pointer_and_client_dedupe(self):
+        from workbench import agent_gateway
+        conv = pipeline.post(self.ctx, "conversation-create", {"title": "指针测试"})["conversation"]
+        cid = conv["id"]
+        # Same client_request_id twice -> one user turn persisted.
+        agent_gateway._save_turn(self.ctx, cid, "第一条", "", [], [], client_request_id="req_phaseA_1")
+        agent_gateway._save_turn(self.ctx, cid, "第一条", "", [], [], client_request_id="req_phaseA_1")
+        loaded = pipeline.load_conversation(self.ctx, cid)
+        users = [m for m in loaded["messages"] if m.get("client_request_id") == "req_phaseA_1"]
+        self.assertEqual(len(users), 1, loaded["messages"])
+        # Same text, different key -> a second turn (explicit double-send).
+        agent_gateway._save_turn(self.ctx, cid, "第一条", "", [], [], client_request_id="req_phaseA_2")
+        loaded = pipeline.load_conversation(self.ctx, cid)
+        users = [m for m in loaded["messages"] if m.get("content") == "第一条"]
+        self.assertEqual(len(users), 2, loaded["messages"])
+        # normalize round-trip keeps the key (FINAL §4.9 whitelist).
+        again = pipeline.load_conversation(self.ctx, cid)
+        saved = pipeline.save_conversation(self.ctx, again)
+        reloaded = pipeline.load_conversation(self.ctx, saved["id"])
+        keys = [m.get("client_request_id") for m in reloaded["messages"] if m.get("client_request_id")]
+        self.assertEqual(sorted(keys), ["req_phaseA_1", "req_phaseA_2"], reloaded["messages"])
+
 
 if __name__ == "__main__":
     unittest.main()

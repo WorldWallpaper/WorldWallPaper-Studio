@@ -51,6 +51,19 @@ export interface ToolCallRecord {
   args: unknown;
   ok: boolean;
   error_code?: string;
+  /**
+   * Phase A (FINAL §5/A3): Pi toolCallId, threaded from the execute
+   * callback's first argument so session.ts pairs tool_execution_end
+   * events to THIS call instead of find-by-name.
+   */
+  tool_call_id?: string;
+  /**
+   * Phase A (FINAL §5/A2): whitelisted receipt extracted from a
+   * successful Python envelope. The gateway attributes created/touched
+   * works from this, never from a whole-library diff. Only wid/created/
+   * job_id/version are copied; nothing else crosses.
+   */
+  receipt?: { wid?: string; created?: boolean; job_id?: string; version?: number };
   /** D-M6: success-path needs_approval payload (e.g. pending_interactions). */
   needs_approval?: unknown;
   /**
@@ -169,6 +182,24 @@ export async function callPythonTool(
     clearTimeout(timer);
     if (signal) signal.removeEventListener('abort', onAbort);
   }
+}
+
+/**
+ * Phase A (FINAL §5/A2): extract the whitelisted attribution receipt
+ * from a successful Python envelope. Only wid/created/job_id/version
+ * cross; everything else stays in the tool result seen by the model.
+ */
+export function toolReceipt(envelope: PythonToolEnvelope): ToolCallRecord['receipt'] {
+  if (!envelope.ok) return undefined;
+  const data = (envelope as { data?: unknown }).data;
+  if (!data || typeof data !== 'object') return undefined;
+  const d = data as Record<string, unknown>;
+  const receipt: NonNullable<ToolCallRecord['receipt']> = {};
+  if (typeof d.wid === 'string' && d.wid) receipt.wid = d.wid;
+  if (d.created === true) receipt.created = true;
+  if (typeof d.job_id === 'string' && d.job_id) receipt.job_id = d.job_id;
+  if (typeof d.version === 'number') receipt.version = d.version;
+  return Object.keys(receipt).length ? receipt : undefined;
 }
 
 /** Feed a Python envelope back to the model as a tool result. */
@@ -291,7 +322,7 @@ function makeTool(
   observe?: ToolCallObserver,
   skillGuard?: LoadedSkillRegistry,
 ): ToolDefinition {
-  const execute: ExecuteFn = async (_toolCallId, params, signal) => {
+  const execute: ExecuteFn = async (toolCallId, params, signal) => {
     const requiredSkill = requiredSkillFor(name, (params ?? {}) as Record<string, unknown>);
     if (requiredSkill && skillGuard && !skillGuard.hasLoaded(conversationId, requiredSkill)) {
       const envelope = skillGuard.guardError(name, requiredSkill);
@@ -299,6 +330,7 @@ function makeTool(
         name,
         args: params ?? {},
         ok: false,
+        tool_call_id: toolCallId,
         error_code: envelope.error?.code ?? 'VALIDATION_FAILED',
       });
       return toToolResult(envelope);
@@ -312,6 +344,8 @@ function makeTool(
       name,
       args: params ?? {},
       ok: envelope.ok,
+      tool_call_id: toolCallId,
+      receipt: toolReceipt(envelope),
       ...(envelope.ok ? {} : { error_code: envelope.error?.code ?? 'TOOL_UNAVAILABLE' }),
       // D-M6: success-path needs_approval (data.needs_approval / pending_interactions)
       ...(envelope.ok && (envelope as { data?: Record<string, unknown> }).data?.needs_approval
@@ -413,7 +447,7 @@ function makeAskUserQuestionTool(conversationId: string, observe?: ToolCallObser
     },
     { additionalProperties: false },
   );
-  const execute: ExecuteFn = async (_toolCallId, params) => {
+  const execute: ExecuteFn = async (toolCallId, params) => {
     const args = (params ?? {}) as Record<string, unknown>;
     const checked = validateQuestionParams(args);
     if ('fieldErrors' in checked) {
@@ -427,7 +461,7 @@ function makeAskUserQuestionTool(conversationId: string, observe?: ToolCallObser
           field_errors: checked.fieldErrors,
         },
       };
-      observe?.({ name: 'ask_user_question', args, ok: false, error_code: 'VALIDATION_FAILED' });
+      observe?.({ name: 'ask_user_question', args, ok: false, tool_call_id: toolCallId, error_code: 'VALIDATION_FAILED' });
       return toToolResult(envelope);
     }
     // turn_id is backfilled by the gateway at persist time (§2); the sidecar
@@ -437,7 +471,7 @@ function makeAskUserQuestionTool(conversationId: string, observe?: ToolCallObser
       conversation_id: conversationId,
       ...checked.request,
     };
-    observe?.({ name: 'ask_user_question', args, ok: true, question_request: questionRequest });
+    observe?.({ name: 'ask_user_question', args, ok: true, tool_call_id: toolCallId, question_request: questionRequest });
     return toToolResult({
       ok: true,
       data: { status: 'awaiting_user', question_id: questionRequest.question_id },
@@ -599,6 +633,8 @@ export function buildTools(
         {
           wid: Type.String({ description: '目标作品 wid（不得是引用作品）' }),
           patch: planPatchSchema,
+          // Phase A (FINAL §5/A2): optional optimistic-lock baseline.
+          expected_version: Type.Optional(Type.Integer({ description: '读时版本号（来自 get_wallpaper.version）；传入则版本不符拒绝套用旧基线补丁' })),
           reference_wids: optionalStringArray('仅作参考的作品 wid 列表，不得作为修改目标'),
         },
         { additionalProperties: false },
@@ -667,6 +703,8 @@ export function buildTools(
         {
           wid: Type.String({ description: '目标作品 wid' }),
           patch: catalogPatchSchema,
+          // Phase A (FINAL §5/A2): optional optimistic-lock baseline.
+          expected_version: Type.Optional(Type.Integer({ description: '读时版本号（来自 get_wallpaper.version）；传入则版本不符拒绝套用旧基线补丁' })),
         },
         { additionalProperties: false },
       ),

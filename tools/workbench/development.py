@@ -249,6 +249,11 @@ def run(ctx: Context, wid: str, job_key: str, thread_id: str = "", msg_id: str =
             size_kb = round(pkg_info["size_bytes"] / 1024)
             with record_lock(path):
                 fresh_rec, _ = pipeline.load_record(ctx, wid)
+                # Phase A (FINAL §5/A4): a late worker from a superseded
+                # job must not overwrite the current delivery. Mirror
+                # update_job's job_key check (development.py:173-174).
+                if fresh_rec["jobs"]["build"].get("id") != job_key:
+                    raise RuntimeError("该构建任务已被更新版本取代，迟到包不覆盖当前交付。")
                 fresh_rec["delivery"] = {
                     "sha": pkg_info["sha"],
                     "path": d_path.relative_to(ctx.data).as_posix(),

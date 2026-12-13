@@ -6,7 +6,11 @@ const {chromium} = require(process.env.WWP_PLAYWRIGHT || 'playwright');
 async function run() {
     const [url, output] = process.argv.slice(2);
     const expected = new URL(url).searchParams.get('scene');
-    const browser = await chromium.launch({channel:process.env.WWP_BROWSER || 'chrome'});
+    // WWP_CHROME passthrough (canonical WSL shape): headless-shell path
+    // so the workbench simulator does not depend on a system Chrome install.
+    const browser = process.env.WWP_CHROME
+        ? await chromium.launch({executablePath:process.env.WWP_CHROME, args:['--no-sandbox']})
+        : await chromium.launch({channel:process.env.WWP_BROWSER || 'chrome'});
     try {
         const page = await browser.newPage({viewport:{width:1350,height:980}});
         const errors = [];

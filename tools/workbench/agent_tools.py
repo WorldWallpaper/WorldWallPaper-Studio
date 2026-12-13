@@ -387,8 +387,25 @@ def create_wallpaper(ctx, params: dict, conversation_id: str) -> dict:
             "plan": schema.normalize_plan(scratch_wid, {}),
         }
         _merged_plan_patch(scratch_wid, scratch_rec, initial_patch)
-    created = pipeline.create_from_idea(ctx, idea, "", None, start_draft=not suppress_draft)
+    # Phase A (FINAL §5/A2): snapshot the wid set BEFORE creation so we
+    # can tell a fresh record from a pre-existing one honestly, without
+    # re-deriving pipeline.create_from_idea's slug rules (Chinese ideas
+    # take the wp_<random> branch, which a re-derivation cannot predict).
+    _before_ids = set()
+    try:
+        _wd = ctx.data / "wallpapers"
+        if _wd.is_dir():
+            _before_ids = {f.stem for f in _wd.glob("*.json")}
+    except Exception:
+        _before_ids = set()
+    # Pass an explicit_id through when supplied so the derived slug is
+    # deterministic (existing scratch-validation key); otherwise the
+    # idea-derived/random slug rules in pipeline apply unchanged.
+    _explicit_id = schema.clean_str(params.get("explicit_id", ""), 80)
+    created = pipeline.create_from_idea(ctx, idea, _explicit_id, None, start_draft=not suppress_draft)
     wid = created["id"]
+    was_created = wid not in _before_ids
+    _pre_existing = not was_created
     path = pipeline.wallpaper_file(ctx, wid)
     from .server import record_lock
     with record_lock(path):
@@ -398,31 +415,35 @@ def create_wallpaper(ctx, params: dict, conversation_id: str) -> dict:
         for r in refs:
             if r["url"] not in seen:
                 rec["plan"]["references"].append(r)
+        # Phase A (FINAL §5/A2): a fresh-create initial_patch must never
+        # overwrite a pre-existing record. On reuse, references may still
+        # be appended (additive, URL-deduped) but the plan patch is
+        # refused with an explicit conflict instead of silently landing.
+        patch_refused = False
         if initial_patch is not None:
-            new_attrs, new_plan = _merged_plan_patch(wid, rec, initial_patch)
-            rec["attributes"] = new_attrs
-            rec["plan"] = new_plan
-            rec["version"] = int(rec.get("version", 1)) + 1
-            rec["history"] = (rec.get("history") or []) + [{"at": schema.now_iso(), "action": "agent-patch", "version": rec["version"], "note": "create_wallpaper initial_patch"}]
-        if refs or initial_patch is not None:
+            if _pre_existing:
+                patch_refused = True
+            else:
+                new_attrs, new_plan = _merged_plan_patch(wid, rec, initial_patch)
+                rec["attributes"] = new_attrs
+                rec["plan"] = new_plan
+                rec["version"] = int(rec.get("version", 1)) + 1
+                rec["history"] = (rec.get("history") or []) + [{"at": schema.now_iso(), "action": "agent-patch", "version": rec["version"], "note": "create_wallpaper initial_patch"}]
+        if refs or (initial_patch is not None and not patch_refused):
             pipeline.save_record(path, rec)
     rec = _load(ctx, wid)
     pend = pipeline.derive_pending_interactions(ctx, wid, rec, None)
     # draft_started is explicit: True only when an async draft may still run
     # and could overwrite the skeleton — never silent.
     draft_started = bool(rec.get("jobs", {}).get("draft", {}).get("status") == "running")
-    # Move conversation pointer for UI recovery only; routing never depends on it.
-    # M5(1): do NOT append a second role=user copy of `idea` — the gateway
-    # already persisted this turn's user message via _save_turn, so a repeat
-    # would duplicate the turn (and retry would triple-write). Only bind the
-    # conversation's current-work pointer to the new wid.
-    if conversation_id:
-        try:
-            pipeline.post(ctx, "conversation-bind", {"conversation_id": conversation_id, "current_work_id": wid})
-        except Exception:
-            pass
+    # Phase A (FINAL §5/A2): do NOT bind the conversation pointer here.
+    # Tool execution must not implicitly steal the UI pointer; the
+    # gateway moves it afterwards only when it still matches this turn's
+    # hint (FINAL §4.8). Routing never depends on the pointer.
     return _ok({
         "wid": wid,
+        "created": bool(was_created),
+        "patch_refused_existing": bool(_pre_existing and initial_patch is not None),
         "stage": rec.get("stage"),
         "version": rec.get("version"),
         "plan_digest": rec.get("plan_digest", ""),
@@ -433,10 +454,38 @@ def create_wallpaper(ctx, params: dict, conversation_id: str) -> dict:
     })
 
 
+def _expected_version(params: dict) -> int | None:
+    # Phase A (FINAL §5/A2, written-dead): optional optimistic lock.
+    # Absent/invalid means "no expectation" (legacy behaviour); a present
+    # integer is compared against the locked fresh record's version.
+    raw = params.get("expected_version")
+    if raw is None:
+        return None
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        raise ToolError("VALIDATION_FAILED", "expected_version 必须是整数。", fields={"expected_version": "先 get_wallpaper 读取最新 version 再填入"})
+    return v if v >= 1 else None
+
+
+def _check_expected_version(fresh: dict, expected: int | None, wid: str) -> None:
+    if expected is None:
+        return
+    current = int(fresh.get("version", 1) or 1)
+    if current != expected:
+        raise ToolError(
+            "VERSION_CONFLICT",
+            f"作品 {wid} 已变更（当前 version={current}，期望 version={expected}），拒绝套用旧基线补丁。",
+            hint="先用 get_wallpaper 读取最新 version/plan_digest，基于最新基线重新生成 patch 后再试；同一字段冲突交用户裁决。",
+            fields={"expected_version": f"期望 {expected}，当前 {current}"},
+        )
+
+
 def revise_plan(ctx, params: dict, conversation_id: str) -> dict:
     wid = _require_wid(params)
     _reject_legacy_instruction(params, "revise_plan")
     patch = params.get("patch")
+    expected_version = _expected_version(params)
     rec = _load(ctx, wid)
     refs = _refs(ctx, params, wid)
     _ensure_not_ref(wid, refs)
@@ -459,6 +508,7 @@ def revise_plan(ctx, params: dict, conversation_id: str) -> dict:
             raise ToolError("JOB_RUNNING", "已有任务运行中，先用 get_job_status 查询状态。")
         if fresh.get("pending_queue"):
             raise ToolError("NEEDS_APPROVAL", "存在未处理排队意见，先处理或删除排队消息再修订规划。")
+        _check_expected_version(fresh, expected_version, wid)
         new_attrs, new_plan = _merged_plan_patch(wid, fresh, patch)
         fresh["attributes"] = new_attrs
         fresh["plan"] = new_plan
@@ -594,6 +644,7 @@ def revise_catalog(ctx, params: dict, conversation_id: str) -> dict:
     wid = _require_wid(params)
     _reject_legacy_instruction(params, "revise_catalog")
     patch = params.get("patch")
+    expected_version = _expected_version(params)
     rec = _load(ctx, wid)
     if rec.get("stage") != "tagging":
         raise ToolError("STAGE_NOT_ALLOWED", f"当前阶段 {rec.get('stage')} 不能修订标签；请先完成实施与测试进入 tagging。")
@@ -608,6 +659,7 @@ def revise_catalog(ctx, params: dict, conversation_id: str) -> dict:
             raise ToolError("STAGE_NOT_ALLOWED", f"当前阶段 {fresh.get('stage')} 不能修订标签；请先完成实施与测试进入 tagging。")
         if _busy(fresh):
             raise ToolError("JOB_RUNNING", "已有任务运行中，先用 get_job_status 查询状态。")
+        _check_expected_version(fresh, expected_version, wid)
         new_cat = _merged_catalog_patch(fresh, patch)
         # Same floor as confirm-catalog (pipeline post): >=1 aspect enabled.
         if not any(item["enabled"] for item in new_cat["supported_aspects"]):

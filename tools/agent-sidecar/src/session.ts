@@ -168,13 +168,38 @@ export class SidecarError extends Error {
   }
 }
 
+interface TurnState {
+  text: string;
+  toolCalls: ToolCallRecord[];
+  pending?: PromptResult['pending_interaction'];
+  needsApproval?: PromptResult['pending_interaction'];
+  question?: PromptResult['question_request'];
+}
+
 interface ConversationEntry {
   session: AgentSession;
   unsubscribe: () => void;
   queue: Promise<void>;
   queued: number;
   /** Accumulates the current turn's streamed text + tool calls. */
-  turn: { text: string; toolCalls: ToolCallRecord[]; pending?: PromptResult['pending_interaction']; needsApproval?: PromptResult['pending_interaction']; question?: PromptResult['question_request'] };
+  turn: TurnState;
+  /**
+   * Phase A (FINAL §5/A3): the currently-RUNNING turn's execution object.
+   * The session subscription projects only to this object, so a queued
+   * prompt can never steal the running turn's callback or accumulator.
+   * Each prompt() run() captures its own TurnState and installs it here
+   * when it starts executing.
+   */
+  activeTurn?: TurnState;
+  /**
+   * Phase A R2 (FINAL §4.11): isolation epoch. dispose()/timeout bumps it;
+   * events stamped with an older epoch are late events from a dead turn
+   * and are dropped at the subscription, while events of the CURRENT
+   * epoch with no activeTurn (e.g. the tail message_update of a turn
+   * that just settled, before the next run installs its sink) still
+   * project through the entry's last sink instead of being swallowed.
+   */
+  epoch: number;
   /** Set when the current/next prompt must fail fast (model unavailable, cancelled). */
   fatal?: { code: string; message: string; hint?: string };
   /** M13: replaceable per-turn event sink (rebound on every prompt()). */
@@ -284,16 +309,63 @@ export class SessionManagerRegistry {
             models: [{ id: 'wwp-fake-model', name: 'WWP Fake Model', reasoning: false }],
           });
           this.#faux = faux;
+          // Phase A R2 (FINAL §9.2): per-conversation scripted buckets so
+          // browser e2e can drive a deterministic create->plan flow
+          // instead of the default list-only script. Buckets:
+          //  - msg contains "WWP_FAKE_CREATE": load_skill(planning) ->
+          //    create_wallpaper(initial_patch) -> text (multi-step via
+          //    toolResult counting, tracked per conversation key below)
+          //  - default: list_wallpapers (smoke TOOL_UNAVAILABLE path)
+          // The counter lives on the registry so concurrent conversations
+          // never share step state.
+          const fakeSteps = new Map<string, number>();
           const script = (
             context: Parameters<Parameters<FauxProviderHandle['setResponses']>[0][number] extends never ? never : (c: { messages: readonly { role?: string }[] }) => unknown>[0],
           ): ReturnType<typeof fauxAssistantMessage> => {
-            const last = context.messages.at(-1) as { role?: string } | undefined;
+            const msgs = context.messages as readonly { role?: string; content?: unknown }[];
+            const last = msgs.at(-1) as { role?: string } | undefined;
+            const flatten = (c: unknown): string => typeof c === 'string'
+              ? c
+              : Array.isArray(c)
+                ? c.map((p) => (p && typeof p === 'object' && 'text' in (p as any)) ? String((p as any).text ?? '') : '').join('')
+                : '';
+            // Match against ALL user texts in the window (the harness
+            // prepends turn context; the marker may not be in the first
+            // user message if a system-style prefix intervenes).
+            const allUserText = msgs.filter((m) => m.role === 'user').map((m) => flatten(m.content)).join('\n');
+            const firstText = allUserText;
+            const key = firstText.slice(0, 80);
+            if (firstText.includes('WWP_FAKE_CREATE')) {
+              // Stateless step derivation from the transcript itself:
+              // count toolResults already in context. (A Map counter
+              // keyed by text slice raced Pi's per-call queue shift:
+              // each stream() call consumes one queued script fn, so
+              // step increments could skip or repeat across calls.)
+              const toolResults = msgs.filter((m) => m.role === 'toolResult').length;
+              const step = toolResults;
+              if (last?.role === 'toolResult') {
+                fakeSteps.set(key, step + 1);
+                if (step === 1) {
+                  return fauxAssistantMessage([fauxToolCall('create_wallpaper', {
+                    idea: '雨夜城市动态壁纸（fake 确定性脚本）',
+                    suppress_auto_draft: true,
+                    initial_patch: {
+                      attributes: { mood: '安静治愈', art_style: '手绘水彩', category: '城市与铁道', interaction_mode: '陀螺仪视差', render_stack: 'webgl' },
+                      plan: { title: '雨夜霓虹（fake）', composition: '竖屏主体居中偏下，顶部留时钟区，前景雨滴层。', motion: '雨滴缓降，视差轻移。', storyboard: '待机呼吸 -> 触发雨势 -> 平滑收束。' },
+                    },
+                  })], { stopReason: 'toolUse' });
+                }
+                return fauxAssistantMessage('（fake model）已创建作品并生成规划，等待确认卡。');
+              }
+              fakeSteps.set(key, step);
+              return fauxAssistantMessage([fauxToolCall('load_skill', { name: 'worldwallpaper-planning' })], { stopReason: 'toolUse' });
+            }
             if (last?.role === 'toolResult') return fauxAssistantMessage('（fake model）已收到工具结果。');
             return fauxAssistantMessage([fauxToolCall('list_wallpapers', {})], { stopReason: 'toolUse' });
           };
           // faux queues are consumed per call; repeat the script so later
           // prompts on the same registry still get a full turn.
-          faux.setResponses([script, script, script, script]);
+          faux.setResponses(Array.from({ length: 32 }, () => script));
           runtime.registerNativeProvider(faux.provider);
           this.#resolvedModel = { provider: 'wwp-fake', id: 'wwp-fake-model' };
         } else {
@@ -420,16 +492,16 @@ export class SessionManagerRegistry {
   ): Promise<ConversationEntry> {
     const existing = this.#map.get(conversationId);
     if (existing) {
-      // M13: rebind the live subscriber to this turn's callback (production
-      // JSON path passes a no-op; NDJSON passes its writer).
-      existing.onEvent = onEvent;
+      // Phase A (FINAL §5/A3): do NOT rebind here. The running turn owns
+      // the subscription sink via activeTurn; rebinding on arrival let a
+      // queued second prompt steal the first turn's events. Each run()
+      // installs its own sink when it starts executing.
       return existing;
     }
     // M17: concurrent first turns for one conversation share one creation.
     const inflight = this.#creating.get(conversationId);
     if (inflight) {
       const entry = await inflight;
-      entry.onEvent = onEvent;
       return entry;
     }
     const creation = this.#createEntry(conversationId, hints, onEvent);
@@ -460,6 +532,11 @@ export class SessionManagerRegistry {
     // Observer wired after entry creation so tool records land in the current turn.
     let entryRef: ConversationEntry | undefined;
     const tools = buildTools(bridge, conversationId, (rec) => {
+      // Record into the entry's CURRENT accumulator. entry.turn always
+      // aliases the running turn (run() installs it before prompting),
+      // so no activeTurn gate is needed here: a settled turn's late
+      // observer lands in whatever accumulator is current — which is
+      // exactly the running turn's, since tools only execute mid-turn.
       if (entryRef) entryRef.turn.toolCalls.push(rec);
     }, this.skillGuard);
 
@@ -503,12 +580,31 @@ export class SessionManagerRegistry {
       queue: Promise.resolve(),
       queued: 0,
       turn: { text: '', toolCalls: [] },
+      epoch: 0,
       onEvent,
     };
     entryRef = entry;
 
     const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-      this.#project(entry, conversationId, event, entry.onEvent ?? onEvent);
+      // Phase A R3 (FINAL §4.11): judge by activeTurn at the subscription.
+      // Pi events carry no epoch stamp, so isolation is decided here:
+      // project ONLY while a turn is running (activeTurn set, installed
+      // by run() before it calls session.prompt). Consequences:
+      //  - a queued second prompt's followUp events are generated only
+      //    after its own run() calls session.prompt — by then its own
+      //    TurnState is active, so they land in its accumulator, never
+      //    the first turn's;
+      //  - events arriving after dispose/timeout (epoch bumped, active
+      //    cleared) are dropped instead of leaking into a successor;
+      //  - tail deltas of a settled turn arrive before waitForIdle
+      //    resolves, i.e. while activeTurn is still set — nothing
+      //    legitimate is swallowed.
+      if ((event as { __wwpEpoch?: number }).__wwpEpoch !== undefined
+        && (event as { __wwpEpoch?: number }).__wwpEpoch !== entry.epoch) return;
+      if (!entry.activeTurn) return;
+      const emit = entry.onEvent;
+      if (!emit) return;
+      this.#project(entry, conversationId, event, emit);
     });
     entry.unsubscribe = unsubscribe;
     this.#map.set(conversationId, entry);
@@ -546,7 +642,14 @@ export class SessionManagerRegistry {
       }
       case 'tool_execution_end': {
         const approval = event.isError ? needsApprovalFromResult((event as { result?: unknown }).result) : undefined;
-        const rec = entry.turn.toolCalls.find((t) => t.name === event.toolName && t.ok === !event.isError);
+        // Phase A (FINAL §5/A3): pair by Pi toolCallId when present;
+        // fall back to most-recent unconsumed same-name record only for
+        // events that carry no id (older Pi builds).
+        const evId = (event as { toolCallId?: string }).toolCallId;
+        const rec = (evId
+          ? entry.turn.toolCalls.find((t) => t.tool_call_id === evId)
+          : [...entry.turn.toolCalls].reverse().find((t) => t.name === event.toolName && t.ok === !event.isError))
+          ?? entry.turn.toolCalls.find((t) => t.name === event.toolName && t.ok === !event.isError && !t.tool_call_id);
         emit({
           type: 'tool.completed',
           conversation_id: conversationId,
@@ -643,12 +746,32 @@ export class SessionManagerRegistry {
 
     const run = async (): Promise<PromptResult> => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      entry.turn = { text: '', toolCalls: [], pending: undefined };
-      // D-H4: a queued turn must honour a prior cancel — do NOT clear a
-      // CANCELLED fatal at run start; only clear it once the queue drains.
+      // Phase A (FINAL §5/A3): this run owns its TurnState. entry.turn is
+      // kept as a live alias for #project (which writes streamed deltas
+      // into entry.turn); cleanup in the finally below restores it so a
+      // settled turn never leaks events into the next queued prompt.
+      const turnState: TurnState = { text: '', toolCalls: [], pending: undefined };
+      entry.turn = turnState;
+      entry.activeTurn = turnState;
+      entry.onEvent = onEvent;
+      const myEpoch = entry.epoch;
+      const finishRun = () => {
+        if (entry.activeTurn === turnState) {
+          entry.activeTurn = undefined;
+          // Keep entry.onEvent pointing at THIS turn's sink: tail events
+          // of the settled turn (same epoch) still project to it. The
+          // next run overwrites entry.onEvent when it installs its own.
+          // Epoch bump (timeout/dispose) is what isolates late events.
+        }
+      };
+      // D-H4 (Phase A revised): a queued turn still honours a cancel that
+      // landed while it waited — but the fatal is consumed HERE, at this
+      // turn's start, so it cannot poison turns queued after it. The old
+      // behaviour poisoned every later prompt forever.
       const priorFatal = (entry as { fatal?: { code: string } }).fatal;
       if (priorFatal?.code === 'CANCELLED') {
-        entry.turn = { text: '', toolCalls: [] };
+        entry.fatal = undefined;
+        finishRun();
         onEvent({ type: 'turn.cancelled', conversation_id: conversationId });
         return {
           reply: '',
@@ -670,6 +793,11 @@ export class SessionManagerRegistry {
       const timeoutPromise = new Promise<never>((_resolve, reject) => {
         timer = setTimeout(() => {
           entry.fatal = { code: 'TURN_TIMEOUT', message: `本轮已超时（${Math.round(timeoutMs / 1000)}s）已自动取消` };
+          // Isolate this turn's late events: bump the epoch so anything
+          // Pi still emits for it is dropped at the subscription, then
+          // abort. The session itself is disposed lazily by the next
+          // prompt if it never goes idle (see prompt() entry check).
+          if (entry.epoch === myEpoch) entry.epoch += 1;
           entry.session.abort().catch(() => {});
           reject(new Error('TURN_TIMEOUT'));
         }, timeoutMs);
@@ -690,15 +818,16 @@ export class SessionManagerRegistry {
         if (code === 'CANCELLED') onEvent({ type: 'turn.cancelled', conversation_id: conversationId });
         else onEvent({ type: 'turn.failed', conversation_id: conversationId, error_code: code, message: msg });
         return {
-          reply: entry.turn.text,
-          tool_calls: entry.turn.toolCalls,
-          ...(entry.turn.pending ? { pending_interaction: entry.turn.pending } : {}),
-          ...(entry.turn.needsApproval ? { pending_interaction: entry.turn.needsApproval } : {}),
-          ...(entry.turn.question ? { question_request: entry.turn.question } : {}),
+          reply: turnState.text,
+          tool_calls: turnState.toolCalls,
+          ...(turnState.pending ? { pending_interaction: turnState.pending } : {}),
+          ...(turnState.needsApproval ? { pending_interaction: turnState.needsApproval } : {}),
+          ...(turnState.question ? { question_request: turnState.question } : {}),
           error: { code, message: msg, ...(fatalNow?.hint ? { hint: fatalNow.hint } : {}) },
         };
       } finally {
         if (timer) clearTimeout(timer);
+        finishRun();
       }
       const fatalAfter = readFatal();
       if (fatalAfter) {
@@ -706,24 +835,24 @@ export class SessionManagerRegistry {
         if (fatalNow.code === 'CANCELLED') onEvent({ type: 'turn.cancelled', conversation_id: conversationId });
         else onEvent({ type: 'turn.failed', conversation_id: conversationId, error_code: fatalNow.code, message: fatalNow.message });
         return {
-          reply: entry.turn.text,
-          tool_calls: entry.turn.toolCalls,
-          ...(entry.turn.pending ? { pending_interaction: entry.turn.pending } : {}),
+          reply: turnState.text,
+          tool_calls: turnState.toolCalls,
+          ...(turnState.pending ? { pending_interaction: turnState.pending } : {}),
           // Parity fix (§1.4): this fatal path previously dropped
           // needsApproval (present in the other two assemblies) — a
           // cancelled/timed-out turn could swallow a gate card. Carry all
           // three so timeout/cancel never eats the question card either.
-          ...(entry.turn.needsApproval ? { pending_interaction: entry.turn.needsApproval } : {}),
-          ...(entry.turn.question ? { question_request: entry.turn.question } : {}),
+          ...(turnState.needsApproval ? { pending_interaction: turnState.needsApproval } : {}),
+          ...(turnState.question ? { question_request: turnState.question } : {}),
           error: { code: fatalNow.code, message: fatalNow.message, ...(fatalNow.hint ? { hint: fatalNow.hint } : {}) },
         };
       }
       return {
-        reply: entry.turn.text,
-        tool_calls: entry.turn.toolCalls,
-        ...(entry.turn.pending ? { pending_interaction: entry.turn.pending } : {}),
-        ...(entry.turn.needsApproval ? { pending_interaction: entry.turn.needsApproval } : {}),
-        ...(entry.turn.question ? { question_request: entry.turn.question } : {}),
+        reply: turnState.text,
+        tool_calls: turnState.toolCalls,
+        ...(turnState.pending ? { pending_interaction: turnState.pending } : {}),
+        ...(turnState.needsApproval ? { pending_interaction: turnState.needsApproval } : {}),
+        ...(turnState.question ? { question_request: turnState.question } : {}),
       };
     };
 
@@ -741,6 +870,12 @@ export class SessionManagerRegistry {
   async cancel(conversationId: string): Promise<boolean> {
     const entry = this.#map.get(conversationId);
     if (!entry) return false;
+    // Phase A (FINAL §5/A3): cancelling an IDLE session must not poison
+    // future prompts. Only a running turn (activeTurn set / streaming)
+    // earns the CANCELLED fatal; an idle cancel is a no-op returning
+    // false so callers can simply retry sending.
+    const idle = !entry.activeTurn && !entry.session.isStreaming && entry.queued === 0;
+    if (idle) return false;
     entry.fatal = { code: 'CANCELLED', message: '已被用户取消' };
     try {
       await entry.session.abort();
@@ -771,6 +906,9 @@ export class SessionManagerRegistry {
   dispose(conversationId: string): void {
     const entry = this.#map.get(conversationId);
     if (!entry) return;
+    // Isolate in-flight events before teardown so a late callback can
+    // never project into any successor session reusing this entry slot.
+    entry.epoch += 1;
     this.#map.delete(conversationId);
     this.#lastActive.delete(conversationId);
     this.skillGuard.clear(conversationId);

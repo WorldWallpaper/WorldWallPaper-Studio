@@ -25,6 +25,42 @@ class Unavailable(ValueError):
     pass
 
 
+def _find_node() -> str | None:
+    """Resolve a Linux node binary for the simulator (shared fallback chain).
+
+    Mirrors agent_gateway._find_node: explicit ``WWP_NODE_BIN``, then PATH
+    ``node`` (``.exe`` hits skipped — WSL PATH may resolve to Windows
+    node.exe, which cannot run test_scene.cjs), then well-known locations
+    including /tmp/node-v22.21.1-linux-x64/bin/node used by the canonical
+    browser harness. Previously simulator() used bare shutil.which('node'),
+    so under the canonical command (no PATH prefix) the simulator always
+    reported unavailable while the sidecar chain worked.
+    """
+    explicit = os.environ.get("WWP_NODE_BIN", "")
+    if explicit:
+        return explicit
+    fixed = [
+        shutil.which("node"),
+        "/tmp/node-v22.21.1-linux-x64/bin/node",
+        str(Path.home() / ".local/node/bin/node"),
+        str(Path.home() / ".nvm/versions/node/default/bin/node"),
+        "/usr/local/bin/node",
+        "/usr/bin/node",
+    ]
+    for cand in fixed:
+        if not cand or cand.endswith(".exe"):
+            continue
+        p = Path(cand)
+        if p.is_file() and os.access(p, os.X_OK):
+            return cand
+    nvm_root = Path.home() / ".nvm/versions/node"
+    if nvm_root.is_dir():
+        versions = sorted((d for d in nvm_root.glob("*/bin/node") if d.is_file()), reverse=True)
+        if versions:
+            return str(versions[0])
+    return None
+
+
 def command(args, timeout: int = 30, env=None, input_bytes: bytes | None = None) -> str:
     result = subprocess.run(
         args,
@@ -68,7 +104,7 @@ def simulator(ctx, bundle: dict, folder: Path) -> dict:
     if bundle["manifest"].get("scene_type") != "webgl_shader":
         raise Unavailable("此作品为 Android 原生渲染管线，请使用真机测试。")
     env = os.environ.copy()
-    node = shutil.which("node")
+    node = _find_node()
     if not node:
         raise Unavailable("模拟器自动测试需要本机安装 Node.js 与 Playwright。")
     src_path = Path(bundle["path"])
