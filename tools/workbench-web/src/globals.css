@@ -31,6 +31,12 @@
     --sidebar-accent: 240 4.8% 93.5%;
     --sidebar-accent-foreground: 240 5.9% 10%;
     --sidebar-border: 240 5.9% 90%;
+    /* 前端重构 §2.4 尺寸令牌：导航宽由变量驱动，浮层统一层级/高度/宽度 */
+    --nav-w: 240px;
+    --nav-w-collapsed: 64px;
+    --pop-max-h: min(24rem, 60dvh);
+    --pop-w: 336px;
+    --pop-z: 40;
   }
 
   .dark {

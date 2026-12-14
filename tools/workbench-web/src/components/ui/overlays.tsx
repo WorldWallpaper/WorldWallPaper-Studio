@@ -1,6 +1,7 @@
 import * as React from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import * as CollapsiblePrimitive from "@radix-ui/react-collapsible";
+import * as PopoverPrimitive from "@radix-ui/react-popover";
 import { X } from "lucide-react";
 import { cn } from "@/lib/helpers";
 
@@ -62,3 +63,34 @@ export function DialogModal({
 export const Collapsible = CollapsiblePrimitive.Root;
 export const CollapsibleTrigger = CollapsiblePrimitive.Trigger;
 export const CollapsibleContent = CollapsiblePrimitive.Content;
+
+/* ------------------------------------------------------------------
+ * Popover 封装（前端重构 §3.3/§3.4/§3.6，官方 @radix-ui/react-popover）：
+ * - 受控 open 由调用方单一真相源驱动；modal=false（默认，无焦点陷阱）；
+ * - Content 统一挂 z-[var(--pop-z)]（§2.4，值 40），Dialog/toast（z-50）压其上；
+ * - 焦点分工见 §4.3：命令浮层 onOpenAutoFocus preventDefault 留焦 textarea、
+ *   Esc 单点走 textarea 侧 preventDefault；历史下拉 onCloseAutoFocus 回入口按钮；
+ * - 嵌套豁免见 §3.3：外层 onInteractOutside 只豁免 role="menu" 内层菜单容器。
+ * ------------------------------------------------------------------ */
+
+export const Popover = PopoverPrimitive.Root;
+export const PopoverAnchor = PopoverPrimitive.Anchor;
+export const PopoverTrigger = PopoverPrimitive.Trigger;
+export const PopoverPortal = PopoverPrimitive.Portal;
+export const PopoverClose = PopoverPrimitive.Close;
+
+export const PopoverContent = React.forwardRef<
+  HTMLDivElement,
+  React.ComponentPropsWithoutRef<typeof PopoverPrimitive.Content>
+>(function PopoverContent({ className, ...props }, ref) {
+  return (
+    <PopoverPrimitive.Portal>
+      <PopoverPrimitive.Content
+        ref={ref}
+        className={cn("z-[var(--pop-z)]", className)}
+        {...props}
+      />
+    </PopoverPrimitive.Portal>
+  );
+});
+PopoverContent.displayName = "PopoverContent";

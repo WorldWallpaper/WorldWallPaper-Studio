@@ -4,14 +4,9 @@ import {
   CheckCircle2,
   Loader2,
   Paperclip,
-  Pin,
-  PinOff,
-  Plus,
-  Search,
   Send,
   Slash,
   Square,
-  Trash2,
   XCircle,
 } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -36,9 +31,12 @@ import { commitTurnsToStore, useChatStore, writeDraftToStore } from "@/lib/store
 import { bucketOf, confirmKeyFor, draftKeyFor, outboxKeyFor, qeditKeyFor, readDraftKey, readOutbox, writeDraftKey, writeOutbox } from "@/lib/stores/draftStorage";
 import { notify } from "@/lib/stores/ui";
 import { encodeChatAttachment, isCoarsePointer, isImeComposing, motionOK, resolveMedia, scrollContainerTo, shortDate, shortTime } from "@/lib/helpers";
-import { Badge, Button, Card, Input, Textarea } from "@/components/ui/primitives";
+import { Badge, Button, Input, Textarea } from "@/components/ui/primitives";
 import { cn } from "@/lib/helpers";
 import { ConfirmCard } from "@/components/ConfirmCard";
+import { HistoryDropdown } from "@/components/HistoryDropdown";
+import { ComposerSettings } from "@/components/ComposerSettings";
+import { ComposerMenu } from "@/components/ComposerMenu";
 import { QuestionCard, type QuestionAnswer, type QuestionCardState } from "@/components/QuestionCard";
 import { PipelineDetailView } from "@/views/PipelineDetailView";
 
@@ -170,6 +168,10 @@ export function ChatView({
   const [showPreview, setShowPreview] = useState(false);
   const [histIdx, setHistIdx] = useState(-1);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const composerRowRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<{ kind: "at" | "slash"; start: number; end: number } | null>(null);
+  const suppressSelectRef = useRef(false);
+  const pendingCursorRef = useRef<number | null>(null);
   const questionCardRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const confirmDockRef = useRef<HTMLDivElement>(null);
@@ -485,32 +487,70 @@ export function ChatView({
   const panelOpen = atOpen || slashOpen;
 
   const closePanels = useCallback((returnFocus = true) => {
+    const trig = triggerRef.current;
+    const valid = Boolean(trig && trig.end >= trig.start);
     setAtOpen(false);
     setSlashOpen(false);
     setAtQuery("");
     setSlashQuery("");
+    triggerRef.current = null;
     if (returnFocus) {
-      requestAnimationFrame(() => inputRef.current?.focus({ preventScroll: true }));
+      requestAnimationFrame(() => {
+        const el = inputRef.current;
+        if (!el) return;
+        el.focus({ preventScroll: true });
+        try {
+          if (pendingCursorRef.current != null) {
+            const pos = Math.min(pendingCursorRef.current, el.value.length);
+            suppressSelectRef.current = true;
+            el.setSelectionRange(pos, pos);
+            pendingCursorRef.current = null;
+            requestAnimationFrame(() => { suppressSelectRef.current = false; });
+          } else if (valid && trig) {
+            const pos = Math.min(trig.end, el.value.length);
+            suppressSelectRef.current = true;
+            el.setSelectionRange(pos, pos);
+            requestAnimationFrame(() => { suppressSelectRef.current = false; });
+          }
+        } catch {}
+      });
     }
   }, []);
 
-  const detectTrigger = (text: string) => {
-    // §8.4: no panel while IME composing.
+  /** 光标行模型解析（§3.5 [B1]）：只依赖 selectionStart，只看光标所在行行首至光标。
+   *  onChange（读 e.target.selectionStart）与 onSelect 共用；IME 组合期间不触发。
+   *  打字同步更新 triggerEnd；触发符被删/光标出本行时作废（closePanels 不强弹光标）。 */
+  const syncTrigger = (text: string, cursor: number | null) => {
     if (composingRef.current) return;
-    const head = text.slice(0, 60);
-    if (/(^|\s)@([^\s@]*)$/.test(head) || text.endsWith("@")) {
-      const m = text.match(/@([^\s@]*)$/);
-      setAtQuery(m?.[1] || "");
-      setAtOpen(true);
-      setSlashOpen(false);
-    } else if (text.startsWith("/") && !text.includes("\n")) {
-      setSlashQuery(text.slice(1));
+    const cur = cursor ?? text.length;
+    const lineStart = text.lastIndexOf("\n", cur - 1) + 1;
+    const before = text.slice(lineStart, cur);
+    if (before.startsWith("/")) {
+      const prev = triggerRef.current;
+      triggerRef.current = { kind: "slash", start: lineStart, end: cur };
+      setSlashQuery(before.slice(1));
       setSlashOpen(true);
       setAtOpen(false);
-    } else {
-      setAtOpen(false);
-      setSlashOpen(false);
+      void prev;
+      return;
     }
+    const m = before.match(/(^|\s)@([^\s@]*)$/);
+    if (m) {
+      const q = m[2] || "";
+      triggerRef.current = { kind: "at", start: cur - q.length - 1, end: cur };
+      setAtQuery(q);
+      setAtOpen(true);
+      setSlashOpen(false);
+      return;
+    }
+    triggerRef.current = null;
+    setAtOpen(false);
+    setSlashOpen(false);
+  };
+
+  const detectTrigger = (text: string) => {
+    const el = inputRef.current;
+    syncTrigger(text, el ? el.selectionStart : text.length);
   };
 
   const insertWorkRef = (item: WpSummary, mode: "continue" | "reference") => {
@@ -532,11 +572,52 @@ export function ChatView({
     } else {
       notify(`已将「${item.title}」作为参考引用（不切换当前作品）`);
     }
-    writeDraft(useChatStore.getState().draft.replace(/@[^\s]*$/, "") + `@${item.title} `, "insert-ref");
+    {
+      const cur = useChatStore.getState().draft;
+      const trig = triggerRef.current;
+      const insertText = `@${item.title} `;
+      if (trig && trig.kind === "at" && cur.slice(trig.start, trig.end).startsWith("@")) {
+        const next = cur.slice(0, trig.start) + insertText + cur.slice(trig.end);
+        pendingCursorRef.current = trig.start + insertText.length;
+        writeDraft(next, "insert-ref");
+      } else {
+        const next = cur.replace(/@[^\s]*$/, "") + insertText;
+        pendingCursorRef.current = next.length;
+        writeDraft(next, "insert-ref");
+      }
+    }
     closePanels(true);
   };
 
+  const removeSlashTrigger = () => {
+    const trig = triggerRef.current;
+    if (!trig || trig.kind !== "slash") return;
+    const cur = useChatStore.getState().draft;
+    if (!cur.slice(trig.start, trig.end).startsWith("/")) return;
+    const next = cur.slice(0, trig.start) + cur.slice(trig.end);
+    pendingCursorRef.current = trig.start;
+    writeDraft(next, "typing");
+  };
+
   const runSlashAction = async (actionId: string) => {
+    if (actionId === "distill") {
+      removeSlashTrigger();
+      setSlashOpen(false);
+      setSlashQuery("");
+      if (!view?.id) { notify("请先选择或创建一件在研壁纸"); closePanels(true); return; }
+      const text = window.prompt("要提炼的经验描述");
+      if (!text?.trim()) { closePanels(true); return; }
+      try {
+        const res = await postJson<any>("evolution/distill", { text: text.trim(), scope: "planning", wallpaper_id: view.id });
+        if (res && typeof res === "object" && "stats" in res) {
+          queryClient.setQueryData(queryKeys.evolution, res);
+        }
+        notify(res?.badge ? `已提炼：${res.badge.title || "规则已确认落盘"}` : "已提炼进规则库");
+      } catch (e: any) { notify(e.message); }
+      closePanels(true);
+      return;
+    }
+    removeSlashTrigger();
     setSlashOpen(false);
     setSlashQuery("");
     if (!view?.id) {
@@ -1161,6 +1242,7 @@ export function ChatView({
         { id: "reopen:planning", label: "退回规划" },
         { id: "reopen:concept", label: "退回概念图" },
         { id: "use-as-reference", label: "用作当前参考" },
+        { id: "distill", label: "提炼经验" },
       ].filter((a) => !slashQuery || a.label.includes(slashQuery)),
     [slashQuery]
   );
@@ -1181,6 +1263,7 @@ export function ChatView({
   function chooseSlash(index: number) {
     if (index < slashSkills.length) {
       const s = slashSkills[index];
+      removeSlashTrigger();
       if (s && !skillRefs.includes(s.id)) setSkillRefs((p) => [...p, s.id]);
       closePanels(true);
       if (s) notify(`技能「${s.name}」将在下一条消息生效`);
@@ -1198,6 +1281,20 @@ export function ChatView({
   function panelEnter() {
     if (atOpen) chooseAt(atHi);
     else if (slashOpen) chooseSlash(slashHi);
+  }
+
+  /** Alt+Enter（§3.6 [B3] 次动作）：@ 行用作参考；无次动作的行回落为无操作。 */
+  function panelAltEnter() {
+    if (atOpen) {
+      const w = filteredWorks[atHi];
+      if (w) insertWorkRef(w, "reference");
+      else setWeakHint("先在列表里选一项");
+    }
+  }
+
+  function panelHomeEnd(toEnd: boolean) {
+    if (atOpen) setAtHi(toEnd ? Math.max(0, filteredWorks.length - 1) : 0);
+    else if (slashOpen) setSlashHi(toEnd ? Math.max(0, slashCount - 1) : 0);
   }
 
   function panelArrow(dir: 1 | -1) {
@@ -1367,11 +1464,6 @@ export function ChatView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastRowId]);
-
-  const jumpToTurn = (rowId: string) => {
-    const el = scrollRef.current?.querySelector(`#turn-${CSS.escape(rowId)}`) as HTMLElement | null;
-    scrollElCentered(el);
-  };
 
   // §9.5 history recall: enter only from an empty draft; typing exits.
   // I-5: only server rows recallable; local non-terminal bubbles excluded.
@@ -1666,9 +1758,15 @@ export function ChatView({
   const onComposerKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     // §8.4 IME guard first, on every input surface.
     if (isImeComposing(e) || composingRef.current) return;
+    // 分支序定版（§3.6 [R-4]）：IME→Esc→Alt+Enter→Enter→↑↓→Tab→Home/End→Ctrl+End。
     if (e.key === "Escape" && panelOpen) {
       e.preventDefault();
       closePanels(true);
+      return;
+    }
+    if (panelOpen && e.altKey && e.key === "Enter") {
+      e.preventDefault();
+      panelAltEnter();
       return;
     }
     if (e.key === "Enter" && !e.shiftKey && panelOpen) {
@@ -1679,6 +1777,24 @@ export function ChatView({
     if (panelOpen && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
       e.preventDefault();
       panelArrow(e.key === "ArrowUp" ? -1 : 1);
+      return;
+    }
+    if (panelOpen && e.key === "Tab") {
+      e.preventDefault();
+      panelEnter();
+      return;
+    }
+    if (panelOpen && (e.key === "Home" || e.key === "End")) {
+      e.preventDefault();
+      panelHomeEnd(e.key === "End");
+      return;
+    }
+    if (e.ctrlKey && e.key === "End") {
+      e.preventDefault();
+      stickBottomRef.current = true;
+      setStickBottom(true);
+      setUnreadBelow(0);
+      stickToBottomNow();
       return;
     }
     if (e.key === "ArrowUp" || e.key === "ArrowDown") {
@@ -1698,186 +1814,134 @@ export function ChatView({
     }
   };
 
-  const panelSearchKey = (which: "at" | "slash") => (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (isImeComposing(e) || composingRef.current) return;
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closePanels(true);
-    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
-      e.preventDefault();
-      panelArrow(e.key === "ArrowUp" ? -1 : 1);
-    } else if (e.key === "Enter" || e.key === "Tab") {
-      // §9.1/M6: panel Tab == Enter (insert highlighted, refocus composer) —
-      // unlike card Tab which travels naturally (§8.2-3). Never sends body.
-      e.preventDefault();
-      if (which === "at") chooseAt(atHi);
-      else chooseSlash(slashHi);
+  /** 工具条 @ 按钮（§3.5 [B1]）：一律光标插入；仅当光标前一字符为行首/空白时插入，
+   *  有选区时以选区起点为插入点、替换选区，起点前字符同样须行首/空白，否则整单拒绝。 */
+  const insertAtFromToolbar = () => {
+    const el = inputRef.current;
+    const cur = useChatStore.getState().draft;
+    if (!el) { setWeakHint("先点输入框再插入 @ 引用"); return; }
+    el.focus({ preventScroll: true });
+    const start = el.selectionStart ?? cur.length;
+    const end = el.selectionEnd ?? start;
+    const beforeChar = start === 0 ? "" : cur[start - 1];
+    if (!(start === 0 || beforeChar === "\n" || /\s/.test(beforeChar))) {
+      setWeakHint("@ 只能插入在行首或空白之后（光标前是「" + (beforeChar || "") + "」）");
+      return;
     }
+    const next = cur.slice(0, start) + "@" + cur.slice(end);
+    writeDraft(next, "insert-ref");
+    pendingCursorRef.current = start + 1;
+    window.requestAnimationFrame(() => {
+      const node = inputRef.current;
+      if (!node) return;
+      node.focus({ preventScroll: true });
+      suppressSelectRef.current = true;
+      try { node.setSelectionRange(start + 1, start + 1); } catch {}
+      requestAnimationFrame(() => { suppressSelectRef.current = false; });
+      syncTrigger(node.value, node.selectionStart);
+    });
   };
 
-  return (
-    <div className="flex h-[calc(100dvh-7rem)] min-h-0 flex-col gap-3 lg:flex-row">
-      {!heroOnly ? (
-        <aside className="w-full shrink-0 overflow-y-auto lg:w-64 lg:self-stretch">
-          {workspace ? (
-            <Card className="mb-3 p-3" data-workspace-tree>
-              <p className="text-xs font-semibold">工作区 · {workspace.label}</p>
-              <p className="mt-0.5 truncate font-mono text-[10px] text-muted-foreground" title={workspace.workspace_id}>
-                {workspace.workspace_id}
-              </p>
-              <div className="mt-2 space-y-1 text-xs text-muted-foreground">
-                <p>├ 对话（{conversations.filter((c) => !c.archived).length}）</p>
-                <p>├ 在研作品（{works.filter((w) => w.stage !== "archived").length}）</p>
-                <p>└ 成品（{works.filter((w) => w.stage === "archived").length}）</p>
-              </div>
-            </Card>
-          ) : null}
-          <Card className="p-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">对话列表</h2>
-              <Button type="button" size="xs" variant="outline" onClick={newConversation}>
-                <Plus className="h-3 w-3" /> 新建
-              </Button>
-            </div>
-            <div className="mt-2 space-y-1">
-              {conversations.length === 0 ? (
-                <p className="text-xs text-muted-foreground">暂无已保存对话</p>
-              ) : (
-                conversations.map((c) => (
-                  <div key={c.id} className={cn("rounded-lg border px-2.5 py-2 text-xs", convId === c.id && "border-primary bg-primary/5")}>
-                    <button
-                      type="button"
-                      className="flex w-full items-center gap-1.5 text-left font-medium"
-                      onClick={() => switchConversation(c)}
-                    >
-                      <span className="flex-1 truncate">{c.title}</span>
-                      {c.pinned ? <Pin className="h-3 w-3" /> : null}
-                      {(c.pending_count || 0) > 0 ? <Badge variant="destructive">等你拍板</Badge> : null}
-                      {convId === c.id && activeQuestion?.state === "active" ? <Badge variant="outline">等你选择</Badge> : null}
-                    </button>
-                    <div className="mt-1 flex items-center gap-1 text-[11px] text-muted-foreground">
-                      <span>{shortDate(c.updated_at)}</span>
-                      <button
-                        type="button"
-                        aria-label={c.pinned ? "取消置顶" : "置顶"}
-                        title={c.pinned ? "取消置顶" : "置顶"}
-                        className="ml-auto hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={async () => {
-                          try { await postJson("pipeline/conversation-pin", { conversation_id: c.id, pinned: !c.pinned }); } catch (e: any) { notify(e.message); return; }
-                          await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
-                          await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-                        }}
-                      >
-                        {c.pinned ? <PinOff className="h-3 w-3" /> : <Pin className="h-3 w-3" />}
-                      </button>
-                      <button
-                        type="button"
-                        className="hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={async () => {
-                          const t = window.prompt("对话标题", c.title);
-                          if (t?.trim()) {
-                            try { await postJson("pipeline/conversation-rename", { conversation_id: c.id, title: t.trim() }); } catch (e: any) { notify(e.message); return; }
-                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
-                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-                          }
-                        }}
-                      >
-                        改名
-                      </button>
-                      <button
-                        type="button"
-                        className="hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={async () => {
-                          if (window.confirm("归档该对话？归档后可恢复。")) {
-                            try { await postJson("pipeline/conversation-archive", { conversation_id: c.id, archived: true }); } catch (e: any) { notify(e.message); return; }
-                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
-                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-                          }
-                        }}
-                      >
-                        归档
-                      </button>
-                      <button
-                        type="button"
-                        aria-label="删除对话"
-                        title="删除"
-                        className="hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-                        onClick={async () => {
-                          if (window.confirm("删除该对话？此操作不可恢复。")) {
-                            await postJson("pipeline/conversation-delete", { conversation_id: c.id });
-                            await queryClient.refetchQueries({ queryKey: queryKeys.conversation(c.id) }).catch(() => {});
-                            await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
-                            writeDraftKey(c.id, "");
-                            try {
-                              localStorage.removeItem(outboxKeyFor(c.id));
-                            } catch {}
-                            if (c.id === convId) {
-                              setConvId("");
-                              convIdRef.current = "";
-                              setConvMessages([]);
-                              changeActiveWid("");
-                              setAttachments([]);
-                              setSkillRefs([]);
-                              setActiveQuestion(null);
-                              setSendError("");
-                              commitTurns([], outboxKeyFor(null));
-                              writeDraft("", "typing");
-                            }
-                          }
-                        }}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                ))
-              )}
-            </div>
-            <div className="mt-3 border-t pt-3">
-              <p className="text-xs font-medium text-muted-foreground">在研壁纸（点选恢复现场）</p>
-              <div className="mt-1.5 space-y-1">
-                {works.filter((w) => w.stage !== "archived").slice(0, 8).map((w) => (
-                  <button
-                    key={w.id}
-                    type="button"
-                    className={cn("flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs hover:bg-accent", activeWid === w.id && "bg-primary/5")}
-                    onClick={() => {
-                      changeActiveWid(w.id);
-                      loadView(w.id);
-                      rememberWork(w.id);
-                    }}
-                  >
-                    <span className="flex-1 truncate">{w.title}</span>
-                    {w.action_needed ? <Badge>等拍板</Badge> : null}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </Card>
-          {userRows.length > 1 ? (
-            <Card className="mt-3 p-3">
-              <p className="text-xs font-medium text-muted-foreground">轮次跳转</p>
-              <div className="mt-1.5 flex flex-wrap gap-1">
-                {userRows.map((m, i) => (
-                  <button key={m._rowId || m.id} type="button" className="rounded border px-1.5 py-0.5 text-[11px] hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" onClick={() => jumpToTurn(m._rowId || m.id)}>
-                    第{i + 1}轮
-                  </button>
-                ))}
-              </div>
-            </Card>
-          ) : null}
-        </aside>
-      ) : null}
+  /** 工具条 / 按钮（§3.5 [B1']）：仅当光标所在行行首至光标全为空白时插入 /，
+   *  否则拒绝（草稿只增不毁，不再整稿覆盖）。 */
+  const insertSlashFromToolbar = () => {
+    const el = inputRef.current;
+    const cur = useChatStore.getState().draft;
+    if (!el) { setWeakHint("先点输入框再输入 / 命令"); return; }
+    el.focus({ preventScroll: true });
+    const start = el.selectionStart ?? cur.length;
+    const lineStart = cur.lastIndexOf("\n", start - 1) + 1;
+    const prefix = cur.slice(lineStart, start);
+    if (!/^\s*$/.test(prefix)) {
+      setWeakHint("/ 命令须在行首输入（当前行已有文字，先移到行首再点 /）");
+      return;
+    }
+    const next = cur.slice(0, start) + "/" + cur.slice(start);
+    writeDraft(next, "insert-ref");
+    window.requestAnimationFrame(() => {
+      const node = inputRef.current;
+      if (!node) return;
+      node.focus({ preventScroll: true });
+      suppressSelectRef.current = true;
+      try { node.setSelectionRange(start + 1, start + 1); } catch {}
+      requestAnimationFrame(() => { suppressSelectRef.current = false; });
+      syncTrigger(node.value, node.selectionStart);
+    });
+  };
 
+  // 历史下拉回调（§3.3）：会话现有 switch/new/delete 逻辑原样复用，仅入口收敛。
+  const handlePinConversation = async (c: ConversationSummary) => {
+    try { await postJson("pipeline/conversation-pin", { conversation_id: c.id, pinned: !c.pinned }); } catch (e: any) { notify(e.message); return; }
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+  };
+  const handleRenameConversation = async (c: ConversationSummary, title: string) => {
+    try { await postJson("pipeline/conversation-rename", { conversation_id: c.id, title }); } catch (e: any) { notify(e.message); return; }
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+  };
+  const handleArchiveConversation = async (c: ConversationSummary, archived: boolean) => {
+    try { await postJson("pipeline/conversation-archive", { conversation_id: c.id, archived }); } catch (e: any) { notify(e.message); return; }
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversation(c.id) });
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+  };
+  const handleDeleteConversation = async (c: ConversationSummary) => {
+    await postJson("pipeline/conversation-delete", { conversation_id: c.id });
+    await queryClient.refetchQueries({ queryKey: queryKeys.conversation(c.id) }).catch(() => {});
+    await queryClient.invalidateQueries({ queryKey: queryKeys.conversations });
+    writeDraftKey(c.id, "");
+    try { localStorage.removeItem(outboxKeyFor(c.id)); } catch {}
+    if (c.id === convId) {
+      setConvId("");
+      convIdRef.current = "";
+      setConvMessages([]);
+      changeActiveWid("");
+      setAttachments([]);
+      setSkillRefs([]);
+      setActiveQuestion(null);
+      setSendError("");
+      commitTurns([], outboxKeyFor(null));
+      writeDraft("", "typing");
+    }
+  };
+  const handleSelectWorkFromHistory = (w: WpSummary) => {
+    changeActiveWid(w.id);
+    loadView(w.id);
+    rememberWork(w.id);
+  };
+
+  const historyButton = (
+    <HistoryDropdown
+      conversations={conversations}
+      works={works}
+      activeConvId={convId}
+      activeWid={activeWid}
+      hasActiveQuestion={Boolean(activeQuestion?.state === "active")}
+      onSelectConversation={switchConversation}
+      onSelectWork={handleSelectWorkFromHistory}
+      onNewConversation={newConversation}
+      onPinConversation={handlePinConversation}
+      onRenameConversation={handleRenameConversation}
+      onArchiveConversation={handleArchiveConversation}
+      onDeleteConversation={handleDeleteConversation}
+    />
+  );
+
+  return (
+    <div className="flex h-[calc(100dvh-7rem)] min-h-0 flex-col gap-3">
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
         {heroOnly ? (
-          <div className="shrink-0 pb-2 text-center">
-            <h1 className="text-2xl font-semibold">新建对话</h1>
+          <div className="shrink-0 pb-2">
+            <div className="flex items-center gap-2">
+              {historyButton}
+              <h1 className="text-2xl font-semibold">新建对话</h1>
+            </div>
             <p className="mt-2 text-sm text-muted-foreground">先讨论方向，表达明确制作意图后自动建档起草规划。</p>
           </div>
         ) : view ? (
           <>
             <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2 rounded-xl border bg-card px-3 py-2.5">
+              {historyButton}
               {view.cover_url ? <img src={view.cover_url} alt="" className="h-10 w-8 rounded object-cover" /> : null}
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold">{view.record.plan.title}</p>
@@ -1910,7 +1974,10 @@ export function ChatView({
             ) : null}
           </>
         ) : (
-          <p className="mb-3 shrink-0 text-sm text-muted-foreground">当前无作品：先在下方探索，表达制作意图后将自动立项。</p>
+          <div className="mb-3 flex shrink-0 items-center gap-2">
+            {historyButton}
+            <p className="text-sm text-muted-foreground">当前无作品：先在下方探索，表达制作意图后将自动立项。</p>
+          </div>
         )}
 
         {usage?.near_limit ? (
@@ -2388,44 +2455,6 @@ export function ChatView({
           </p>
         ) : null}
 
-        <div className="mt-2 flex shrink-0 flex-wrap items-center gap-2 rounded-xl border bg-card px-3 py-2 text-xs">
-          <span className="font-medium text-muted-foreground">常驻参数：</span>
-          <span>画幅 {view?.record.attributes.target_aspects.join("、") || "9:20 / 9:16 / 1:1"}</span>
-          <span>风格 {view?.record.attributes.art_style || "待定"}</span>
-          <label className="ml-auto flex items-center gap-1.5">
-            <input type="checkbox" checked={devMode} onChange={(e) => setDevMode(e.target.checked)} /> 开发者模式
-          </label>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            onClick={() => {
-              writeDraft(useChatStore.getState().draft + "@", "insert-ref");
-              setAtOpen(true);
-              setSlashOpen(false);
-              const el = inputRef.current;
-              if (el) {
-                el.focus({ preventScroll: true });
-                const v = el.value.length;
-                try { el.setSelectionRange(v, v); } catch {}
-              }
-            }}
-          >
-            <AtSign className="h-3.5 w-3.5" /> @作品
-          </button>
-          <button
-            type="button"
-            className="inline-flex items-center gap-1 underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
-            onClick={() => {
-              writeDraft("/", "insert-ref");
-              setSlashOpen(true);
-              setAtOpen(false);
-              inputRef.current?.focus({ preventScroll: true });
-            }}
-          >
-            <Slash className="h-3.5 w-3.5" /> /命令
-          </button>
-        </div>
-
         {attachments.length > 0 ? (
           <div className="mt-2 flex shrink-0 flex-wrap gap-1.5">
             {attachments.map((a, i) => (
@@ -2471,10 +2500,23 @@ export function ChatView({
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => { e.preventDefault(); onDropFiles(e.dataTransfer.files); }}
         >
-          <div className="flex items-end gap-2">
+          <div ref={composerRowRef} data-composer-anchor className="flex flex-wrap items-end gap-2">
             <Button type="button" variant="ghost" size="icon" className="h-10 w-10 shrink-0 data-[coarse]:h-11" aria-label="添加附件（图片/文本）" title="添加附件（图片/文本）" onClick={() => fileRef.current?.click()}>
               <Paperclip className="h-4 w-4" />
             </Button>
+            <Button type="button" variant="ghost" size="icon" className={cn("h-10 w-10 shrink-0", coarse && "min-h-11")} aria-label="引用在研作品（@）" title="引用在研作品（@）" onClick={insertAtFromToolbar}>
+              <AtSign className="h-4 w-4" />
+            </Button>
+            <Button type="button" variant="ghost" size="icon" className={cn("h-10 w-10 shrink-0", coarse && "min-h-11")} aria-label="唤出技能与动作（/）" title="唤出技能与动作（/）" onClick={insertSlashFromToolbar}>
+              <Slash className="h-4 w-4" />
+            </Button>
+            <ComposerSettings
+              aspectsText={view?.record.attributes.target_aspects.join("、") || ""}
+              styleText={view?.record.attributes.art_style || ""}
+              hasView={Boolean(view)}
+              devMode={devMode}
+              onToggleDevMode={setDevMode}
+            />
             <input
               ref={fileRef}
               type="file"
@@ -2487,6 +2529,18 @@ export function ChatView({
               ref={inputRef}
               value={draft}
               rows={2}
+              role="combobox"
+              aria-expanded={panelOpen}
+              aria-controls={atOpen ? "wwp-at-menu" : slashOpen ? "wwp-slash-menu" : undefined}
+              aria-activedescendant={
+                atOpen
+                  ? filteredWorks[atHi]
+                    ? `at-opt-${filteredWorks[atHi].id}`
+                    : undefined
+                  : slashOpen
+                    ? `slash-opt-${slashHi}`
+                    : undefined
+              }
               aria-label="输入消息"
               aria-describedby="composer-key-hint"
               placeholder={heroOnly ? "例如：做一张适合手机的雨夜城市动态壁纸，顶部给时钟留白" : view ? `给「${view.record.plan.title}」发消息…（@ 选作品 · / 命令 · Enter 发送）` : "先探索或直接说想法：做一张适合手机的雨夜城市动态壁纸，顶部给时钟留白"}
@@ -2497,17 +2551,23 @@ export function ChatView({
                   setHistIdx(-1);
                 }
                 writeDraft(v, "typing");
-                if (!composingRef.current) detectTrigger(v);
+                if (!composingRef.current) syncTrigger(v, e.target.selectionStart);
+              }}
+              onSelect={(e) => {
+                if (suppressSelectRef.current) return;
+                if (composingRef.current) return;
+                syncTrigger(e.currentTarget.value, e.currentTarget.selectionStart);
               }}
               onPaste={onPaste}
               onCompositionStart={() => {
                 composingRef.current = true;
               }}
-              onCompositionEnd={() => {
+              onCompositionEnd={(e) => {
                 composingRef.current = false;
+                syncTrigger(e.currentTarget.value, e.currentTarget.selectionStart);
               }}
               onKeyDown={onComposerKeyDown}
-              className="max-h-[40vh] flex-1 resize-none py-2 text-sm leading-relaxed"
+              className="max-h-[40vh] min-w-0 flex-1 resize-none py-2 text-sm leading-relaxed"
             />
             {inflightTurn ? (
               <Button type="button" variant="outline" size="sm" className={cn("h-10 shrink-0", coarse && "min-h-11")} disabled={stopWaitPending} onClick={stopWaiting}>
@@ -2535,112 +2595,33 @@ export function ChatView({
           </div>
           <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
             <span id="composer-key-hint">{coarse ? "点发送按钮发送 · 回车换行" : "Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史召回（空输入）· 粘贴链接自动关联 · 长文本转附件"}</span>
-            <button type="button" className="underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring" onClick={() => setSlashOpen((v) => !v)}>手动打开 / 面板</button>
+
           </div>
           {isBusy ? <p className="mt-1 text-[11px] text-muted-foreground">停止任务将终止当前任务并清掉服务端队列，本机排队气泡不受影响。</p> : null}
           {inflightTurn ? <p className="mt-1 text-[11px] text-muted-foreground">停止等待只停止本地等待，服务端可能仍在生成。</p> : null}
 
-          {atOpen ? (
-            <div className="mt-3 rounded-xl border bg-popover p-3 shadow-lg">
-              <div className="flex items-center gap-2">
-                <Search className="h-4 w-4 text-muted-foreground" />
-                <Input value={atQuery} onChange={(e) => setAtQuery(e.target.value)} onKeyDown={panelSearchKey("at")} placeholder="搜索在研壁纸…" className="h-8 flex-1" autoFocus />
-                <label className="flex items-center gap-1.5 text-xs">
-                  <input type="checkbox" checked={includeArchived} onChange={(e) => setIncludeArchived(e.target.checked)} /> 含已归档
-                </label>
-              </div>
-              <div className="mt-2 max-h-72 space-y-1 overflow-y-auto">
-                {filteredWorks.length === 0 ? <p className="py-4 text-center text-xs text-muted-foreground">暂无可引用作品</p> : null}
-                {filteredWorks.map((w, wi) => (
-                  <div key={w.id} className={cn("flex items-center gap-2.5 rounded-lg border px-2.5 py-2 hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", wi === atHi && "border-primary bg-primary/5")} tabIndex={-1}>
-                    {w.cover_url ? <img src={w.cover_url} alt="" className="h-10 w-8 rounded object-cover" /> : <span className="flex h-10 w-8 items-center justify-center rounded bg-muted text-[10px]">待生成</span>}
-                    <div className="min-w-0 flex-1">
-                      <p className="truncate text-sm font-medium">{w.title}</p>
-                      <p className="text-[11px] text-muted-foreground">
-                        {w.stage_label} · V{w.version} · {shortDate(w.updated)}
-                        {w.action_needed ? " · 等拍板" : w.thread_running ? " · AI 处理中…" : ""}
-                      </p>
-                    </div>
-                    <Button type="button" size="xs" variant="outline" onClick={() => insertWorkRef(w, "continue")}>继续制作</Button>
-                    <Button type="button" size="xs" variant="ghost" onClick={() => insertWorkRef(w, "reference")}>用作参考</Button>
-                  </div>
-                ))}
-                {filteredWorks.length === 0 ? <p className="text-center text-[11px] text-muted-foreground">没有匹配项，按 Esc 关闭</p> : null}
-              </div>
-              <Button type="button" size="xs" variant="ghost" className="mt-2" onClick={() => closePanels(true)}>关闭</Button>
-            </div>
-          ) : null}
-
-          {slashOpen ? (
-            <div className="mt-3 rounded-xl border bg-popover p-3 shadow-lg">
-              <Input value={slashQuery} onChange={(e) => setSlashQuery(e.target.value)} onKeyDown={panelSearchKey("slash")} placeholder="搜索技能或动作…" className="h-8" autoFocus />
-              <div className="mt-2 max-h-80 space-y-3 overflow-y-auto">
-                <div>
-                  <p className="text-xs font-semibold text-muted-foreground">技能（发送时注入本轮）</p>
-                  <div className="mt-1 space-y-1">
-                    {slashSkills.map((s: any, si: number) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className={cn("flex w-full items-center gap-2 rounded-lg border px-2.5 py-2 text-left text-xs hover:bg-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring", si === slashHi && "border-primary bg-primary/5")}
-                        onClick={() => chooseSlash(si)}
-                      >
-                        <span className="flex-1 truncate">{s.name}</span>
-                        <Badge variant="outline">{s.scope}</Badge>
-                      </button>
-                    ))}
-                    {skills.length === 0 ? <p className="text-xs text-muted-foreground">暂无可用技能</p> : null}
-                  </div>
-                </div>
-                <div>
-                  <p className="text-xs font-semibold text-muted-foreground">动作（即时命令）</p>
-                  <div className="mt-1 grid grid-cols-2 gap-1.5">
-                    {slashActions.map((a, ai) => (
-                      <Button
-                        key={a.id}
-                        type="button"
-                        variant="outline"
-                        size="sm"
-                        className={cn(slashSkills.length + ai === slashHi && "border-primary bg-primary/5")}
-                        onClick={() => chooseSlash(slashSkills.length + ai)}
-                      >
-                        {a.label}
-                      </Button>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <p className="text-xs font-semibold text-muted-foreground">经验</p>
-                  <div className="mt-1 flex gap-1.5">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      onClick={async () => {
-                        const text = window.prompt("要提炼的经验描述");
-                        if (!text?.trim() || !view) return;
-                        try {
-                          const res = await postJson<any>("evolution/distill", { text: text.trim(), scope: "planning", wallpaper_id: view.id });
-                          if (res && typeof res === "object" && "stats" in res) {
-                            queryClient.setQueryData(queryKeys.evolution, res);
-                          }
-                          notify(res?.badge ? `已提炼：${res.badge.title || "规则已确认落盘"}` : "已提炼进规则库");
-                          closePanels(true);
-                        } catch (e: any) {
-                          notify(e.message);
-                        }
-                      }}
-                    >
-                      提炼经验
-                    </Button>
-                    <Button type="button" variant="outline" size="sm" onClick={() => navigate(buildHash({ section: "skills" }))}>打开技能编辑</Button>
-                  </div>
-                </div>
-                {slashCount === 0 ? <p className="text-center text-[11px] text-muted-foreground">没有匹配项，按 Esc 关闭</p> : null}
-              </div>
-              <Button type="button" size="xs" variant="ghost" className="mt-2" onClick={() => closePanels(true)}>关闭</Button>
-            </div>
-          ) : null}
+          <ComposerMenu
+            anchorEl={composerRowRef.current}
+            open={panelOpen}
+            kind={atOpen ? "at" : slashOpen ? "slash" : null}
+            menuId={atOpen ? "wwp-at-menu" : "wwp-slash-menu"}
+            atHi={atHi}
+            slashHi={slashHi}
+            filteredWorks={filteredWorks}
+            slashSkills={slashSkills}
+            slashActions={slashActions}
+            slashCount={slashCount}
+            skillsEmpty={skills.length === 0}
+            includeArchived={includeArchived}
+            onToggleIncludeArchived={setIncludeArchived}
+            onChooseAt={chooseAt}
+            onChooseAtSecondary={(i) => { const w = filteredWorks[i]; if (w) insertWorkRef(w, "reference"); }}
+            onHoverAt={setAtHi}
+            onChooseSlash={chooseSlash}
+            onHoverSlash={setSlashHi}
+            onClose={() => closePanels(false)}
+            onOpenSkills={() => { closePanels(false); navigate(buildHash({ section: "skills" })); }}
+          />
         </form>
       </section>
     </div>

@@ -1,6 +1,6 @@
 import React, { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Flame, Layers, MessagesSquare, Moon, PackageCheck, RefreshCw, Sun } from "lucide-react";
+import { ArrowUpRight, Flame, Layers, MessagesSquare, Moon, PackageCheck, PanelLeftClose, PanelLeftOpen, RefreshCw, Sun } from "lucide-react";
 import { buildHash, parseHash, type SectionKey } from "@/lib/router";
 import { useSessionQuery } from "@/lib/query";
 import { useUiStore } from "@/lib/stores/ui";
@@ -29,7 +29,20 @@ export function App() {
   const setPrefill = useUiStore((st) => st.setPrefill);
   const consumePrefill = useUiStore((st) => st.consumePrefill);
   const prefill = useUiStore((st) => st.prefill);
+  const navCollapsed = useUiStore((st) => st.navCollapsed);
+  const toggleNav = useUiStore((st) => st.toggleNav);
   const [route, setRoute] = React.useState(() => parseHash(window.location.hash));
+  const [isDesktop, setIsDesktop] = React.useState(
+    () => typeof window !== "undefined" && window.matchMedia("(min-width: 768px)").matches
+  );
+  useEffect(() => {
+    const mq = window.matchMedia("(min-width: 768px)");
+    const onChange = () => setIsDesktop(mq.matches);
+    mq.addEventListener?.("change", onChange);
+    return () => mq.removeEventListener?.("change", onChange);
+  }, []);
+  // 有效折叠：仅桌面生效；移动端横排顶栏永显文字（[B6]），且 CSS 隐藏不移除 textContent，故条件渲染。
+  const effectiveCollapsed = navCollapsed && isDesktop;
   const sessionQuery = useSessionQuery();
   const demo = Boolean(sessionQuery.data?.demo);
 
@@ -51,6 +64,19 @@ export function App() {
     const t = window.setTimeout(() => setToastMsg(""), 4200);
     return () => window.clearTimeout(t);
   }, [toastMsg, setToastMsg]);
+
+  // 前端重构痛点一：Ctrl+. / ⌘+. 折叠左导航；<768px 禁用（不写状态、不加折叠类）。
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== ".") return;
+      if (!(e.ctrlKey || e.metaKey)) return;
+      if (!window.matchMedia("(min-width: 768px)").matches) return;
+      e.preventDefault();
+      toggleNav();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [toggleNav]);
 
   // Half-protocol (plan §3.1): callers pass buildHash(...) output WITH "#".
   // Normalize to exactly one leading "#" for the same-hash comparison.
@@ -85,13 +111,21 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col md:flex-row bg-background text-foreground">
-      <aside className="md:fixed md:inset-y-0 md:left-0 md:w-60 z-20 flex flex-col border-b md:border-b-0 md:border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
+      <aside
+        data-nav-collapsed={navCollapsed ? "true" : undefined}
+        className={cn(
+          "md:fixed md:inset-y-0 md:left-0 z-20 flex flex-col border-b md:border-b-0 md:border-r border-sidebar-border bg-sidebar text-sidebar-foreground transition-[width] duration-180 ease-out motion-reduce:transition-none",
+          navCollapsed ? "md:w-[var(--nav-w-collapsed)]" : "md:w-[var(--nav-w)]"
+        )}
+      >
         <div className="flex h-14 items-center gap-2.5 px-5 border-b border-sidebar-border">
-          <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-sm">W</div>
+          <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary text-primary-foreground text-xs font-bold shadow-sm" aria-hidden="true">W</div>
+          {!effectiveCollapsed ? (
           <div className="leading-tight">
             <div className="text-sm font-semibold tracking-tight text-foreground">WorldWallpaper</div>
             <div className="text-[11px] text-muted-foreground">AI 创作工作台</div>
           </div>
+          ) : null}
         </div>
         <nav className="flex md:flex-col gap-1 p-3 overflow-x-auto" aria-label="工作台导航">
           {navItems.map((item) => {
@@ -101,34 +135,70 @@ export function App() {
                 key={item.key}
                 href={buildHash({ section: item.key })}
                 aria-current={active ? "page" : undefined}
+                aria-label={item.label}
+                title={effectiveCollapsed ? item.label : undefined}
                 className={cn(
-                  "flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap",
-                  active ? "bg-sidebar-accent text-sidebar-accent-foreground shadow-sm" : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
+                  "relative flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors whitespace-nowrap",
+                  effectiveCollapsed && "justify-center px-0",
+                  active
+                    ? "bg-sidebar-accent text-sidebar-accent-foreground shadow-sm"
+                    : "text-muted-foreground hover:bg-sidebar-accent/60 hover:text-foreground"
                 )}
               >
+                {active ? <span className="absolute left-0 top-1/2 hidden h-4 w-0.5 -translate-y-1/2 rounded bg-primary md:block" aria-hidden="true" /> : null}
                 {item.icon}
-                <span>{item.label}</span>
+                {!effectiveCollapsed ? <span>{item.label}</span> : null}
               </a>
             );
           })}
         </nav>
         <div className="hidden md:flex mt-auto flex-col gap-2 p-3 border-t border-sidebar-border">
-          <div className="flex items-center justify-between px-2 py-1 text-xs text-muted-foreground">
-            <span className="inline-flex items-center gap-1.5">
+          <div className={cn("flex items-center px-2 py-1 text-xs text-muted-foreground", effectiveCollapsed ? "flex-col gap-2" : "justify-between")}>
+            <span className="inline-flex items-center gap-1.5" title={demo ? "隔离演示项目" : "本地项目"}>
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
-              {demo ? "隔离演示项目" : "本地项目"}
+              {!effectiveCollapsed ? <span>{demo ? "隔离演示项目" : "本地项目"}</span> : null}
             </span>
-            <Button type="button" variant="ghost" size="icon" onClick={() => setDark(!dark)} title="切换深浅色主题">
+            <Button type="button" variant="ghost" size="icon" onClick={() => setDark(!dark)} title="切换深浅色主题" aria-label="切换深浅色主题">
               {dark ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
             </Button>
           </div>
-          <p className="px-2 text-[11px] leading-relaxed text-muted-foreground">技能通过对话中的 / 面板唤出；旧深链 #skills 仍可达编辑页。</p>
+          {!effectiveCollapsed ? <p className="px-2 text-[11px] leading-relaxed text-muted-foreground">技能通过对话中的 / 面板唤出；旧深链 #skills 仍可达编辑页。</p> : null}
+        </div>
+        <div className="hidden md:flex p-3 border-t border-sidebar-border">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            className={cn("w-full", effectiveCollapsed && "px-0")}
+            onClick={toggleNav}
+            aria-label={navCollapsed ? "展开导航轨" : "折叠导航轨"}
+            title={navCollapsed ? "展开导航轨（Ctrl+.）" : "折叠导航轨（Ctrl+.）"}
+            aria-expanded={!navCollapsed}
+          >
+            {navCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            {!effectiveCollapsed ? <span>折叠导航</span> : null}
+          </Button>
         </div>
       </aside>
 
-      <div className="flex-1 md:pl-60 flex flex-col min-w-0">
+      <div
+        className="flex-1 flex flex-col min-w-0 md:pl-[var(--nav-current-w)] transition-[padding] duration-180 ease-out motion-reduce:transition-none"
+        style={{ "--nav-current-w": navCollapsed ? "var(--nav-w-collapsed)" : "var(--nav-w)" } as React.CSSProperties}
+      >
         <header className="sticky top-0 z-10 flex h-14 items-center justify-between gap-4 border-b bg-background/95 px-6 backdrop-blur">
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className="hidden md:inline-flex h-8 w-8 -ml-2"
+              onClick={toggleNav}
+              aria-label={navCollapsed ? "展开导航轨" : "折叠导航轨"}
+              title={navCollapsed ? "展开导航轨（Ctrl+.）" : "折叠导航轨（Ctrl+.）"}
+              aria-expanded={!navCollapsed}
+            >
+              {navCollapsed ? <PanelLeftOpen className="h-4 w-4" /> : <PanelLeftClose className="h-4 w-4" />}
+            </Button>
             <span>WorldWallpaper</span>
             <span>/</span>
             <strong className="font-medium text-foreground">{SECTION_LABELS[route.section]}</strong>

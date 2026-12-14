@@ -21,6 +21,30 @@ const { once } = require('node:events');
 const assert = require('node:assert/strict');
 const { chromium } = require(process.env.WWP_PLAYWRIGHT || 'playwright');
 
+// 浏览器发现（统一门禁修复）：门禁机常无 /opt/google/chrome，channel:'chrome' 必挂；
+// 依次回退：$WWP_CHROME > Playwright 已下载的 chromium(_headless_shell) > channel:'chrome'。
+// 这样本机无系统 Chrome 时也能借用已装 chromium，且保留原有显式路径语义不变。
+async function launchBrowser(chromium) {
+  if (process.env.WWP_CHROME) {
+    return chromium.launch({ executablePath: process.env.WWP_CHROME, args: ['--no-sandbox'] });
+  }
+  const cacheDirs = [path.join(os.homedir(), '.cache', 'ms-playwright'), '/root/.cache/ms-playwright', '/home/qiansuo/.cache/ms-playwright'];
+  const candidates = [];
+  for (const d of cacheDirs) {
+    try {
+      for (const sub of await fs.readdir(d).catch(() => [])) {
+        candidates.push(path.join(d, sub, 'chrome-headless-shell-linux64', 'chrome-headless-shell'));
+        candidates.push(path.join(d, sub, 'chrome-linux64', 'chrome'));
+        candidates.push(path.join(d, sub, 'chrome-headless-shell-linux64', 'chrome'));
+      }
+    } catch {}
+  }
+  for (const c of candidates) {
+    try { await fs.access(c); return chromium.launch({ executablePath: c, args: ['--no-sandbox'] }); } catch {}
+  }
+  return chromium.launch({ channel: process.env.WWP_BROWSER || 'chrome' });
+}
+
 async function main() {
     const root = path.resolve(__dirname, '..');
     const hub = process.env.WWP_HUB_ROOT || path.resolve(root, '..', 'WorldWallPaper-Hub');
@@ -55,6 +79,19 @@ async function main() {
     }
     console.log(`[browser-e2e] python=${pythonExe} platform=${process.platform}`);
 
+    // Phase A R4 canonical shape: sidecar port must be pinned by env or allocated
+    // (default 4319 collides with stray review servers; health check then fails
+    // against a foreign/unhealthy listener). Allocate a free port when unset.
+    if (!process.env.WWP_AGENT_SIDECAR_PORT) {
+        const { createServer } = require('node:net');
+        const freePort = await new Promise((resolve, reject) => {
+            const s = createServer();
+            s.listen(0, '127.0.0.1', () => { const p2 = s.address().port; s.close(() => resolve(p2)); });
+            s.on('error', reject);
+        });
+        process.env.WWP_AGENT_SIDECAR_PORT = String(freePort);
+        console.log(`[browser-e2e] allocated sidecar port=${freePort}`);
+    }
     const server = spawn(
         pythonExe,
         ['tools/wwp_preview.py', '--port', '0', '--no-open', '--demo-dir', data],
@@ -73,9 +110,7 @@ async function main() {
         // Phase A R2: prefer an explicit executable (WWP_CHROME) so WSL
         // runs do not depend on a system Chrome channel install; fall
         // back to the chrome channel for developer machines.
-        browser = process.env.WWP_CHROME
-            ? await chromium.launch({ executablePath: process.env.WWP_CHROME, args: ['--no-sandbox'] })
-            : await chromium.launch({ channel: process.env.WWP_BROWSER || 'chrome' });
+        browser = await launchBrowser(chromium);
         const page = await browser.newPage({ viewport: { width: 1440, height: 940 }, locale: 'zh-CN' });
         const errors = [];
         page.on('pageerror', err => errors.push(err.message));
@@ -226,6 +261,22 @@ async function main() {
         await page.screenshot({ path: path.join(evidence, 'product.png') });
         await page.locator('[role="dialog"] [data-close]').click();
         await page.locator('[data-run-check="simulator"]').click();
+        // Tagging stage is gated by the run-check outcome (readyForTagging:
+        // sim passed OR manual override). The simulator check must pass
+        // before the catalog card appears; then click through to tagging.
+        await page.waitForFunction(async () => {
+            try {
+                const r = await fetch('/studio-api/pipeline/detail?id=fake');
+                const j = await r.json();
+                const det = j?.checks_detail?.simulator?.status || '';
+                const manual = j?.record?.delivery?.manual_override?.status || '';
+                return det === 'passed' || manual === 'passed';
+            } catch { return false; }
+        }, null, { timeout: 60000 });
+        // Advance to tagging via the in-view CTA (server stage follows on confirm-catalog).
+        const toTagging = page.getByRole('button', { name: /前往标签与比例定稿/ });
+        if (await toTagging.isVisible().catch(() => false)) await toTagging.click();
+        await page.waitForTimeout(800);
 
         // 6. Tagging confirm card (auto-advanced); confirm via docked card.
         // L4: wait positively for a confirm affordance; fail if neither appears.
