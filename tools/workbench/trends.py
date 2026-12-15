@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -289,7 +290,60 @@ def suggest(rows, provider):
     return ideas
 
 
+# H-07 bounded transient retry (network-class only). Deterministic
+# failures (4xx client errors, business refusals such as NEEDS_APPROVAL)
+# are never retried; write tools never auto-retry (callers wrap only the
+# read-side provider calls below). Final failure surfaces through the
+# existing FINAL §4.15 TOOL_UNAVAILABLE envelope at the tool layer.
+RETRY_BACKOFFS = (1.0, 4.0)
+
+
+def _is_transient_http_status(status) -> bool:
+    try:
+        code = int(status)
+    except (TypeError, ValueError):
+        return False
+    return code == 429 or 500 <= code <= 599
+
+
+def retry_transient(fn, *, label: str = "provider"):
+    """Run fn(); on transient network failure retry up to 2 times with
+    1s/4s backoff + jitter. Non-transient errors propagate immediately.
+    `fn` must be idempotent (read-only provider calls)."""
+    import random as _random
+    import urllib.error as _urlerr
+    last_exc = None
+    for attempt in range(len(RETRY_BACKOFFS) + 1):
+        try:
+            return fn()
+        except _urlerr.HTTPError as exc:
+            if not _is_transient_http_status(exc.code):
+                raise
+            last_exc = exc
+        except (TimeoutError, ConnectionError, OSError) as exc:
+            # urllib URLError is an OSError subclass; subprocess timeouts
+            # arrive as RuntimeError from structured_reply's codex arm and
+            # are classified by message below.
+            last_exc = exc
+        except RuntimeError as exc:
+            if "超时" not in str(exc) and "timeout" not in str(exc).lower():
+                raise
+            last_exc = exc
+        if attempt < len(RETRY_BACKOFFS):
+            time.sleep(RETRY_BACKOFFS[attempt] + _random.uniform(0, 0.25))
+    raise RuntimeError(f"{label} 暂时不可用（已退避重试 {len(RETRY_BACKOFFS)} 次）：{last_exc}") from last_exc
+
+
 def structured_reply(prompt, schema_definition, provider, images=(), cancel_key: str = ""):
+    # H-07: the whole body is one idempotent read-side provider call;
+    # wrap it in bounded transient retry (429/5xx/timeout only).
+    return retry_transient(
+        lambda: _structured_reply_once(prompt, schema_definition, provider, images=images, cancel_key=cancel_key),
+        label="结构化子模型",
+    )
+
+
+def _structured_reply_once(prompt, schema_definition, provider, images=(), cancel_key: str = ""):
     if provider == "off":
         raise ValueError("AI 已关闭，可在热点发现的采集设置选择 Codex 或 Ollama。")
     if provider == "ollama":

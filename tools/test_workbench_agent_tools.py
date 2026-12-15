@@ -58,6 +58,14 @@ class AgentToolsTest(unittest.TestCase):
         self.assertEqual(got["data"]["stage"], "planning")
         self.assertEqual(got["data"]["version"], 1)
 
+        # H-06: fields subset returns only the judge keys + requested
+        # fields; omitting fields keeps the full payload.
+        subset = self.post("get_wallpaper", {"wid": wid, "fields": ["plan"]})
+        self.assertTrue(subset["ok"], subset)
+        self.assertEqual(set(subset["data"]), {"wid", "stage", "version", "plan_digest", "plan"})
+        self.assertNotIn("attributes", subset["data"])
+        self.assertNotIn("jobs", subset["data"])
+
         listed = self.post("list_wallpapers", {"query": "云朵"})
         self.assertTrue(listed["ok"])
         self.assertEqual(listed["data"]["count"], 1)
@@ -186,14 +194,31 @@ class AgentToolsTest(unittest.TestCase):
         after = self.post("get_preferences", {"wid": wid})
         self.assertNotEqual(after["data"]["attributes"].get("mood"), "清透呼吸")
 
+    def _await_handle(self, job_id, timeout=10.0):
+        import time as _time
+        deadline = _time.monotonic() + timeout
+        while _time.monotonic() < deadline:
+            st = self.post("get_job_status", {"job_id": job_id})
+            self.assertTrue(st["ok"], st)
+            if st["data"]["status"] != "running":
+                return st["data"]
+            _time.sleep(0.05)
+        self.fail(f"draft handle {job_id} never finished")
+
     def test_draft_plan_is_side_effect_free(self):
         wid = self._create("窗台打盹的猫")
         before = self.post("get_wallpaper", {"wid": wid})["data"]
+        # H-07: draft_plan now returns a handle immediately; the
+        # candidate comes back via get_job_status({job_id}).result.
         draft = self.post("draft_plan", {"wid": wid, "instruction": "加上陀螺仪视差与横屏适配，改成赛璐璐风格"})
         self.assertTrue(draft["ok"], draft)
-        self.assertIn("attributes", draft["data"])
-        self.assertIn("plan", draft["data"])
-        self.assertIn("reply_summary", draft["data"])
+        self.assertTrue(draft["data"]["job_id"].startswith("draft_"))
+        self.assertTrue(draft["data"]["pending"])
+        done = self._await_handle(draft["data"]["job_id"])
+        self.assertEqual(done["status"], "complete", done)
+        self.assertIn("attributes", done["result"])
+        self.assertIn("plan", done["result"])
+        self.assertIn("reply_summary", done["result"])
         after = self.post("get_wallpaper", {"wid": wid})["data"]
         self.assertEqual(after["version"], before["version"])
         self.assertEqual(after["stage"], before["stage"])
@@ -204,7 +229,10 @@ class AgentToolsTest(unittest.TestCase):
         # New-scene mode: idea only, no wid created.
         fresh = self.post("draft_plan", {"idea": "雾中山城索道壁纸"})
         self.assertTrue(fresh["ok"], fresh)
-        self.assertNotIn("wid", fresh["data"])
+        job_id = fresh["data"]["job_id"]
+        done = self._await_handle(job_id)
+        self.assertEqual(done["status"], "complete", done)
+        self.assertNotIn("wid", done["result"])
         count = self.post("list_wallpapers", {})["data"]["count"]
         self.assertEqual(count, 1)
 
@@ -243,7 +271,10 @@ class AgentToolsTest(unittest.TestCase):
 
         draft = self.post("draft_catalog", {"wid": wid, "instruction": "加上横屏并补氛围标签"})
         self.assertTrue(draft["ok"], draft)
-        self.assertIn("catalog", draft["data"])
+        self.assertTrue(draft["data"]["job_id"].startswith("draft_"))
+        done = self._await_handle(draft["data"]["job_id"])
+        self.assertEqual(done["status"], "complete", done)
+        self.assertIn("catalog", done["result"])
         still = self.post("get_preferences", {"wid": wid})["data"]["catalog"]
         self.assertEqual(still, before)
 
@@ -288,6 +319,26 @@ class AgentToolsTest(unittest.TestCase):
             bad = self.post("load_skill", {"name": evil})
             self.assertFalse(bad["ok"], evil)
             self.assertEqual(bad["error"]["code"], "VALIDATION_FAILED")
+
+    def test_h05_skill_catalog_sorted_truncated_and_project_scoped(self):
+        # H-05 (3): catalog is stably sorted, descriptions capped at 200
+        # chars, and unrelated global skills never enter the catalog.
+        listed = self.post("list_skills", {})
+        skills = listed["data"]["skills"]
+        names = [s["name"] for s in skills]
+        self.assertEqual(names, sorted(names))
+        self.assertNotIn("wsl-borrow-windows-env", names)
+        for s in skills:
+            self.assertLessEqual(len(s["description"]), 200)
+
+    def test_h05_load_skill_accepts_scope_prefixed_and_bare_names(self):
+        # H-05 (2): scope/name (skills.py entries() format) and bare name
+        # load identically; the canonical returned name stays bare.
+        for name in ("worldwallpaper-planning", "project/worldwallpaper-planning"):
+            loaded = self.post("load_skill", {"name": name})
+            self.assertTrue(loaded["ok"], (name, loaded))
+            self.assertEqual(loaded["data"]["name"], "worldwallpaper-planning")
+            self.assertIn("render_stack", loaded["data"]["instruction"])
 
     def test_get_job_status_and_cancel_on_fresh_work(self):
         created = self.post("create_wallpaper", {"idea": "状态查询猫"})
@@ -709,6 +760,125 @@ class AgentToolsTest(unittest.TestCase):
         reloaded = pipeline.load_conversation(self.ctx, saved["id"])
         keys = [m.get("client_request_id") for m in reloaded["messages"] if m.get("client_request_id")]
         self.assertEqual(sorted(keys), ["req_phaseA_1", "req_phaseA_2"], reloaded["messages"])
+
+
+class DraftAsyncHandleTest(unittest.TestCase):
+    """H-07: slow candidate generation returns a handle at once."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.ctx = Context(projects.HUB, Path(self.tmp.name), demo=True)
+
+    def test_slow_draft_returns_handle_immediately(self):
+        import time as _time
+        from unittest.mock import patch as _patch
+        wid = pipeline.create_from_idea(self.ctx, "慢草稿猫", "h07_slow_cat")["id"]
+
+        def _slow_candidate(ctx, rec=None, idea="", instruction=""):
+            _time.sleep(1.2)
+            return (rec["attributes"], rec["plan"], "slow done")
+
+        with _patch.object(pipeline, "draft_plan_candidate", _slow_candidate):
+            t0 = _time.monotonic()
+            handle = agent_tools.post(self.ctx, "draft_plan", {
+                "conversation_id": "probe",
+                "params": {"wid": wid, "instruction": "慢一点"},
+            })
+            submit_elapsed = _time.monotonic() - t0
+        self.assertTrue(handle["ok"], handle)
+        job_id = handle["data"]["job_id"]
+        self.assertLess(submit_elapsed, 0.9, "bridge must not wait for generation")
+        # Poll to terminal.
+        deadline = _time.monotonic() + 10
+        row = None
+        while _time.monotonic() < deadline:
+            st = agent_tools.post(self.ctx, "get_job_status", {
+                "conversation_id": "probe", "params": {"job_id": job_id}})
+            row = st["data"]
+            if row["status"] != "running":
+                break
+            _time.sleep(0.05)
+        self.assertEqual(row["status"], "complete", row)
+        # NOTE: the worker may run after `with patch` exits (pool busy in
+        # full-suite runs), so reply text may come from the real demo
+        # candidate — terminal completeness is the contract.
+        self.assertIn("reply_summary", row["result"])
+
+
+class TransientRetryTest(unittest.TestCase):
+    """H-07: bounded transient retry classification."""
+
+    def test_5xx_retries_twice_then_structured_runtime_error(self):
+        import urllib.error
+        from unittest.mock import patch as _patch
+        from workbench import trends
+        calls = {"n": 0}
+
+        def _always_503():
+            calls["n"] += 1
+            raise urllib.error.HTTPError("http://x", 503, "busy", {}, None)
+
+        with _patch.object(trends.time, "sleep", lambda s: None):
+            with self.assertRaises(RuntimeError) as cm:
+                trends.retry_transient(_always_503, label="probe")
+        self.assertEqual(calls["n"], 3)  # initial + 2 retries
+        self.assertIn("已退避重试 2 次", str(cm.exception))
+
+    def test_4xx_never_retries(self):
+        import urllib.error
+        from unittest.mock import patch as _patch
+        from workbench import trends
+        calls = {"n": 0}
+
+        def _bad():
+            calls["n"] += 1
+            raise urllib.error.HTTPError("http://x", 400, "bad request", {}, None)
+
+        with _patch.object(trends.time, "sleep", lambda s: None):
+            with self.assertRaises(urllib.error.HTTPError):
+                trends.retry_transient(_bad, label="probe")
+        self.assertEqual(calls["n"], 1)
+
+
+class GatewayUsageLogTest(unittest.TestCase):
+    """H-08: gateway turn-usage lines are log-only, field-whitelisted."""
+
+    def test_usage_line_contains_five_classes_and_hit_rate_only(self):
+        import contextlib
+        import io as _io
+        from workbench import agent_gateway
+        body = {"usage": {"input": 1000, "output": 200, "cacheRead": 9000,
+                          "cacheWrite": 500, "cacheWrite1h": 100,
+                          "api_key": "should-never-log"}}
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            agent_gateway._log_turn_usage("conv_h08", body)
+        out = buf.getvalue()
+        self.assertIn("conversation_id=conv_h08", out)
+        self.assertIn("input=1000", out)
+        self.assertIn("output=200", out)
+        self.assertIn("cacheRead=9000", out)
+        self.assertIn("cacheWrite=500", out)
+        self.assertIn("cacheWrite1h=100", out)
+        self.assertIn("cache_hit_rate=0.900", out)
+        self.assertNotIn("should-never-log", out)
+        self.assertNotIn("api_key", out)
+
+    def test_usage_line_skips_when_absent_or_malformed(self):
+        import contextlib
+        import io as _io
+        from workbench import agent_gateway
+        for body in ({}, {"usage": None}, {"usage": "junk"}, None):
+            buf = _io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                agent_gateway._log_turn_usage("conv_h08", body)  # type: ignore[arg-type]
+            self.assertEqual(buf.getvalue(), "")
+
+    def test_gateway_forwards_cache_retention_env_only(self):
+        src = (Path(__file__).resolve().parent / "workbench" / "agent_gateway.py").read_text("utf-8")
+        self.assertIn('os.environ.get("PI_CACHE_RETENTION")', src)
+        self.assertIn('env["PI_CACHE_RETENTION"]', src)
 
 
 if __name__ == "__main__":

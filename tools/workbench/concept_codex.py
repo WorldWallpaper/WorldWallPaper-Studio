@@ -25,11 +25,20 @@ def instructions(ctx):
         raise RuntimeError("工作台未能读取项目的概念图制作 Skill。") from exc
 
 
-def generate(skill, prompt, files, cancel_key: str = ""):
+def generate(skill, prompt, files, cancel_key: str = "", log_dir=None):
     command = trends.codex_command()
     env = os.environ.copy()
     env.pop("CODEX_THREAD_ID", None)
     home = Path(env.get("CODEX_HOME") or Path.home()/".codex")
+    # H-03: stderr no longer goes to DEVNULL — it lands under
+    # log_dir/concept-{cancel_key}.stderr.log when the caller supplies a
+    # data dir (pipeline passes ctx.data/logs). The 720s communicate
+    # timeout below remains the backstop.
+    errpath = None
+    if log_dir:
+        tag = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in (cancel_key or "concept"))[:40]
+        errpath = Path(log_dir)/f"concept-{tag}.stderr.log"
+        errpath.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="wwp-concept-") as tmp:
         args = [*command, "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only",
                 "--enable", "image_generation", "--disable", "shell_tool", "--disable", "unified_exec",
@@ -42,12 +51,12 @@ def generate(skill, prompt, files, cancel_key: str = ""):
                 + skill + "\n\n本次任务\n" + prompt)
         log = Path(tmp)/"events.jsonl"
         try:
-            with log.open("wb") as out:
+            with log.open("wb") as out, (errpath.open("wb") if errpath else open(os.devnull, "wb")) as errf:
                 proc = subprocess.Popen(
                     [*args, "-"],
                     stdin=subprocess.PIPE,
                     stdout=out,
-                    stderr=subprocess.DEVNULL,
+                    stderr=errf,
                     cwd=tmp,
                     env=env,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -57,7 +66,7 @@ def generate(skill, prompt, files, cancel_key: str = ""):
                     proc.communicate(input=task.encode(), timeout=TIMEOUT)
                 except subprocess.TimeoutExpired as exc:
                     proc.kill()
-                    raise RuntimeError("Codex 制图超时，请核对会话后重试。") from exc
+                    raise RuntimeError("Codex 制图超时，请核对会话后重试。" + (f" stderr 见 {errpath}。" if errpath else "")) from exc
                 finally:
                     unregister_proc(cancel_key, proc.pid)
         except OSError as exc:
@@ -75,7 +84,10 @@ def generate(skill, prompt, files, cancel_key: str = ""):
                 if event.get("type") in ("error", "turn.failed"):
                     error = event.get("message") or (event.get("error") or {}).get("message","")
         if not session or proc.returncode:
-            raise RuntimeError("Codex 制图任务未完成。" + (str(error)[:320] or "请检查本机 Codex 登录状态与网络。"))
+            msg = "Codex 制图任务未完成。" + (str(error)[:320] or "请检查本机 Codex 登录状态与网络。")
+            if errpath:
+                msg += f" stderr 见 {errpath}。"
+            raise RuntimeError(msg)
         folder = (home/"generated_images"/session).resolve()
         images = [p for p in folder.glob("*") if p.suffix.lower() in (".png",".webp",".jpg")
                   and p.is_file() and p.resolve().parent == folder]

@@ -154,6 +154,14 @@ def create_server(port: int, sources: list[Path], packages: list[Path], *, data_
     paths = scene_paths(ctx, sources, packages)
 
     class Handler(BaseHTTPRequestHandler):
+        # H-16: slow-client guard. socket timeout bounds how long a
+        # connection may stall (slow body trickle / idle keep-alive);
+        # 30s is far above the 180s gateway / 170s turn / 120s tool
+        # budgets only in the sense of *idle* gaps — in-flight work
+        # keeps the socket busy with reads/writes well under it, and the
+        # 24MB request cap in server.handle() is unchanged.
+        timeout = 30
+
         def do_POST(self):
             if not studio.handle(self, ctx, 'POST'):
                 self.send_error(404)

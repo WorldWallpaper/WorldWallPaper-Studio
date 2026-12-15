@@ -202,14 +202,70 @@ export function toolReceipt(envelope: PythonToolEnvelope): ToolCallRecord['recei
   return Object.keys(receipt).length ? receipt : undefined;
 }
 
+/**
+ * H-06 truncation layer (FINAL-plan §5/A3 receipt parsing unaffected:
+ * `details` always carries the ORIGINAL full envelope; only the model-
+ * facing `content` text is capped).
+ *
+ * Calibration (measured against the demo-sealed envelopes, 2026-12-15):
+ * a fresh-work get_wallpaper envelope is ~1.8k chars; a fully-planned
+ * work reaches ~14k (plan field alone allows 12k). load_skill of the
+ * authoring skill is ~12.3k chars and is explicitly resident (never
+ * truncated). The 8000-char default therefore lets ordinary envelopes
+ * pass whole while bounding the tail; get_wallpaper gets a tighter
+ * 4000-char summary because its big fields (plan/attributes) are
+ * re-fetchable by `fields` subset. Caps are in characters, matching the
+ * wire format this layer bounds.
+ */
+const DEFAULT_RESULT_LIMIT = 8000;
+const RESULT_LIMITS: Partial<Record<string, number>> = {
+  get_wallpaper: 4000,
+};
+/** Judge-field whitelist for get_wallpaper summaries: these English keys
+ * must survive truncation verbatim (revise_plan compares version/digest). */
+const GET_WALLPAPER_KEEP = ['wid', 'stage', 'version', 'plan_digest'] as const;
+
+/** Truncate an oversized envelope into a model-facing summary object. */
+function summarizeOversized(toolName: string, envelope: PythonToolEnvelope, limit: number): Record<string, unknown> {
+  const data = (envelope as { data?: unknown }).data;
+  const summary: Record<string, unknown> = { ok: envelope.ok, truncated: true };
+  if (toolName === 'get_wallpaper' && data && typeof data === 'object') {
+    const d = data as Record<string, unknown>;
+    for (const key of GET_WALLPAPER_KEEP) {
+      if (key in d) summary[key] = d[key];
+    }
+    summary.hint = '结果过长已摘要：判据字段（wid/stage/version/plan_digest）已保全；用 fields 传子集取剩余字段（如 fields=["plan"]），不要凭摘要臆测大字段内容。';
+  } else {
+    summary.hint = `结果过长（>${limit} 字符）已截断；如需完整字段，请用更窄的查询参数或字段级工具再取。`;
+  }
+  if ((envelope as { error?: unknown }).error) summary.error = (envelope as { error?: unknown }).error;
+  return summary;
+}
+
 /** Feed a Python envelope back to the model as a tool result. */
-function toToolResult(envelope: PythonToolEnvelope): {
+export function toToolResult(envelope: PythonToolEnvelope, toolName?: string): {
   content: { type: 'text'; text: string }[];
   details: PythonToolEnvelope;
   isError?: boolean;
 } {
+  const full = JSON.stringify(envelope);
+  let text = full;
+  let resident = false;
+  if (toolName === 'load_skill' && envelope.ok) {
+    // Resident skill bodies stay whole in history (they are the craft
+    // rules the model must keep applying); the envelope is marked so
+    // later metering (H-15) can account for them separately.
+    resident = true;
+    text = JSON.stringify({ ...(envelope as unknown as Record<string, unknown>), resident: true });
+  } else if (toolName) {
+    const limit = RESULT_LIMITS[toolName] ?? DEFAULT_RESULT_LIMIT;
+    if (full.length > limit) {
+      text = JSON.stringify(summarizeOversized(toolName, envelope, limit));
+    }
+  }
+  void resident;
   return {
-    content: [{ type: 'text', text: JSON.stringify(envelope) }],
+    content: [{ type: 'text', text }],
     details: envelope,
     ...(envelope.ok ? {} : { isError: true }),
   };
@@ -255,6 +311,15 @@ export const SKILL_GUARDED_TOOLS = [
 ] as const;
 export type SkillGuardedTool = (typeof SKILL_GUARDED_TOOLS)[number];
 
+/** H-05 unified skill id: accept bare names and ``scope/name`` (skills.py
+ * entries() format the UI passes in), strip the scope prefix; the bare
+ * name is the canonical guard key — mirrors agent_tools._normalize_skill_name. */
+export function normalizeSkillName(raw: string): string {
+  const text = (raw ?? '').trim();
+  const slash = text.indexOf('/');
+  return slash >= 0 ? text.slice(slash + 1) : text;
+}
+
 /** In-memory per-conversation loaded-skill registry (sidecar only). */
 export class LoadedSkillRegistry {
   readonly #byConversation = new Map<string, Set<string>>();
@@ -262,7 +327,7 @@ export class LoadedSkillRegistry {
   hasLoaded(conversationId: string, skillName?: string): boolean {
     const set = this.#byConversation.get(conversationId);
     if (!set || set.size === 0) return false;
-    return skillName ? set.has(skillName) : true;
+    return skillName ? set.has(normalizeSkillName(skillName)) : true;
   }
 
   markLoaded(conversationId: string, name: string): void {
@@ -271,7 +336,7 @@ export class LoadedSkillRegistry {
       set = new Set<string>();
       this.#byConversation.set(conversationId, set);
     }
-    set.add(name);
+    set.add(normalizeSkillName(name));
   }
 
   clear(conversationId: string): void {
@@ -312,6 +377,21 @@ export function requiredSkillFor(toolName: string, args?: Record<string, unknown
   return REQUIRED_SKILL_BY_TOOL[toolName];
 }
 
+/** H-07 hard circuit breaker: identical (tool, args) invocations beyond
+ * this count in one conversation are refused with retryable:false so a
+ * model loop cannot burn the turn budget re-hitting the same fault.
+ * The counter lives in the makeTool closure (per buildTools instance,
+ * i.e. per conversation session) and resets with the session. */
+const SAME_ARG_BUDGET = 3;
+
+function stableArgsKey(params: unknown): string {
+  try {
+    return JSON.stringify(params ?? {}, Object.keys(params as Record<string, unknown>).sort());
+  } catch {
+    return String(params ?? '');
+  }
+}
+
 function makeTool(
   name: string,
   label: string,
@@ -322,7 +402,30 @@ function makeTool(
   observe?: ToolCallObserver,
   skillGuard?: LoadedSkillRegistry,
 ): ToolDefinition {
+  const sameArgCounts = new Map<string, number>();
   const execute: ExecuteFn = async (toolCallId, params, signal) => {
+    const argKey = stableArgsKey(params);
+    const seen = (sameArgCounts.get(argKey) ?? 0) + 1;
+    sameArgCounts.set(argKey, seen);
+    if (seen > SAME_ARG_BUDGET) {
+      const envelope: PythonToolEnvelope = {
+        ok: false,
+        error: {
+          code: 'TOOL_UNAVAILABLE',
+          message: `同参重复调用已熔断（第 ${seen} 次）：工具 ${name} 参数未变化，继续重试不会改变结果。`,
+          hint: '停止以相同参数重复调用该工具；改参数、换工具，或向用户说明阻塞后结束本轮。',
+          retryable: false,
+        },
+      };
+      observe?.({
+        name,
+        args: params ?? {},
+        ok: false,
+        tool_call_id: toolCallId,
+        error_code: 'TOOL_UNAVAILABLE',
+      });
+      return toToolResult(envelope, name);
+    }
     const requiredSkill = requiredSkillFor(name, (params ?? {}) as Record<string, unknown>);
     if (requiredSkill && skillGuard && !skillGuard.hasLoaded(conversationId, requiredSkill)) {
       const envelope = skillGuard.guardError(name, requiredSkill);
@@ -333,7 +436,7 @@ function makeTool(
         tool_call_id: toolCallId,
         error_code: envelope.error?.code ?? 'VALIDATION_FAILED',
       });
-      return toToolResult(envelope);
+      return toToolResult(envelope, name);
     }
     const envelope = await callPythonTool(config, name, conversationId, params ?? {}, signal);
     if (name === 'load_skill' && envelope.ok && skillGuard) {
@@ -352,7 +455,7 @@ function makeTool(
         ? { needs_approval: (envelope as { data?: Record<string, unknown> }).data }
         : {}),
     });
-    return toToolResult(envelope);
+    return toToolResult(envelope, name);
   };
   return defineTool({
     name,
@@ -462,7 +565,7 @@ function makeAskUserQuestionTool(conversationId: string, observe?: ToolCallObser
         },
       };
       observe?.({ name: 'ask_user_question', args, ok: false, tool_call_id: toolCallId, error_code: 'VALIDATION_FAILED' });
-      return toToolResult(envelope);
+      return toToolResult(envelope, 'ask_user_question');
     }
     // turn_id is backfilled by the gateway at persist time (§2); the sidecar
     // only mints question_id (q_ + hex, same style as cmsg_ ids downstream).
@@ -475,7 +578,7 @@ function makeAskUserQuestionTool(conversationId: string, observe?: ToolCallObser
     return toToolResult({
       ok: true,
       data: { status: 'awaiting_user', question_id: questionRequest.question_id },
-    });
+    }, 'ask_user_question');
   };
   return defineTool({
     name: 'ask_user_question',
@@ -591,10 +694,13 @@ export function buildTools(
   add(makeTool(
       'get_wallpaper',
       'Get wallpaper',
-      '读取作品档案摘要（attributes/plan/concepts 元信息/stage/version/plan_digest/jobs）。修改前必须先读，避免版本冲突。',
+      '读取作品档案摘要（attributes/plan/concepts 元信息/stage/version/plan_digest/jobs）。修改前必须先读，避免版本冲突。结果过长时 sidecar 会摘要（保全 wid/stage/version/plan_digest 并置 truncated+hint），此时用 fields 只取需要的子集（判据字段恒带）。',
       Type.Object(
         {
           wid: Type.String({ description: '作品 wid，必须来自 list_wallpapers 或 create_wallpaper 的返回，不要臆造' }),
+          fields: Type.Optional(Type.Array(Type.String(), {
+            description: '可选字段子集（如 ["plan"]、["attributes","jobs"]）；缺省全量。wid/stage/version/plan_digest 恒返回。',
+          })),
         },
         { additionalProperties: false },
       ),
@@ -647,7 +753,7 @@ export function buildTools(
   add(makeTool(
       'draft_plan',
       'Draft plan',
-      '显式草稿：生成规划候选稿（不落盘、不推进版本、不代表已确认）。idea=新建场景，或 wid+instruction=修订场景，二选一。候选稿回喂给你审阅修改，再用 revise_plan/create_wallpaper.initial_patch 落盘。',
+      '显式草稿（异步句柄）：提交即返回 job_id+pending，候选稿生成后用 get_job_status({job_id}) 取 result（不落盘、不推进版本、不代表已确认）。idea=新建场景，或 wid+instruction=修订场景，二选一。取到候选稿审阅修改后，再用 revise_plan/create_wallpaper.initial_patch 落盘；句柄仅进程内存，重启后失效需重新提交。',
       Type.Object(
         {
           idea: Type.Optional(Type.String({ description: '新建场景的创作想法（与 wid 二选一）' })),
@@ -716,7 +822,7 @@ export function buildTools(
   add(makeTool(
       'draft_catalog',
       'Draft catalog',
-      '显式草稿：生成标签候选稿（不落盘、不代表已确认入库）。返回 catalog 中的 aspect_note/supported_aspects/tags 子集可直接作为 revise_catalog 的 patch；confirmed 是确认状态字段，不要传入 patch，archived_paths 常规修订也不要传。',
+      '显式草稿（异步句柄）：提交即返回 job_id+pending，用 get_job_status({job_id}) 取 result.catalog（不落盘、不代表已确认入库）。catalog 中的 aspect_note/supported_aspects/tags 子集可直接作为 revise_catalog 的 patch；confirmed 是确认状态字段，不要传入 patch，archived_paths 常规修订也不要传。句柄仅进程内存。',
       Type.Object(
         {
           wid: Type.String({ description: '目标作品 wid' }),

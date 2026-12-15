@@ -7,6 +7,7 @@ import copy
 import hashlib
 import io
 import json
+import logging
 import mimetypes
 import os
 import re
@@ -25,6 +26,8 @@ import wwp_preview
 from . import projects
 from . import chat_threads, concept_codex, delivery_checks, evolution, reference_frames, reference_titles, schema, trends
 from .server import Conflict, atomic_write, cancel_procs, kill_process_tree, record_lock, register_proc, revision
+
+log = logging.getLogger(__name__)
 
 DRAFT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wwp-draft")
 CONCEPT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wwp-concept")
@@ -463,6 +466,19 @@ def image_config(ctx) -> dict:
     elif not (api_key or local):
         reason = "请设置 WWP_IMAGE_API_KEY 后重启工作台。"
     return {"enabled": not reason, "reason": reason, "model": model, "host": u.hostname or "", "base": base, "key": api_key, "provider": "http"}
+
+
+def public_image_config(ctx) -> dict:
+    """H-01 response projection: strip base/key before the config leaves the
+    server (the full image_config() is only for internal generation)."""
+    cfg = image_config(ctx)
+    return {
+        "enabled": cfg["enabled"],
+        "reason": cfg["reason"],
+        "model": cfg["model"],
+        "host": cfg["host"],
+        "provider": cfg["provider"],
+    }
 
 
 def render_brief(rec: dict, kind: str = "development") -> str:
@@ -921,11 +937,21 @@ def _generate_remote_image(config: dict, prompt: str, files: list[Path]) -> str:
     else:
         payload = json.dumps(body).encode()
     req = Request(config["base"] + endpoint, data=payload, headers=headers)
-    try:
+
+    def _once() -> str:
         with build_opener(NoRedirect()).open(req, timeout=300) as resp:
             raw = resp.read(21_000_000)
         return json.loads(raw)["data"][0]["b64_json"]
-    except (HTTPError, URLError, OSError, KeyError, ValueError, IndexError) as exc:
+
+    try:
+        # H-07: transient (429/5xx/timeout) retries with bounded backoff;
+        # deterministic 4xx/business errors fail fast through the same
+        # RuntimeError contract. NOTE: for the /images/edits arm a retry
+        # re-sends the same multipart body — the provider call is a
+        # generation (no local state mutated), so this stays idempotent
+        # enough for the bounded-retry purpose; a 4xx never retries.
+        return trends.retry_transient(_once, label="图像生成服务")
+    except (HTTPError, URLError, OSError, KeyError, ValueError, IndexError, RuntimeError) as exc:
         raise RuntimeError(f"图像生成服务调用失败：{exc}") from exc
 
 
@@ -1014,7 +1040,7 @@ def _run_concept_generation(
             if cfg.get("provider") == "codex":
                 skill_text, _ = concept_codex.instructions(ctx)
                 b64, session = concept_codex.generate(
-                    skill_text, prompt, ref_files, cancel_key=f"{wid}:{thread_id or 'concept'}"
+                    skill_text, prompt, ref_files, cancel_key=f"{wid}:{thread_id or 'concept'}", log_dir=ctx.data / "logs"
                 )
             else:
                 session = ""
@@ -1322,7 +1348,7 @@ def build_view(ctx, wid: str) -> dict:
         "reference_frames": ref_frames,
         "marketing_files": _marketing_files(ctx, wid),
         "taxonomy": schema.taxonomy_payload(),
-        "image_service": image_config(ctx),
+        "image_service": public_image_config(ctx),
     }
 
 
@@ -1571,7 +1597,11 @@ def _conversation_file(ctx, conversation_id: str) -> Path:
 def _normalize_conversation(raw: dict, *, default_workspace_id: str = "") -> dict:
     cid = schema.clean_str(raw.get("id", ""), 120)
     messages = []
-    for m in (raw.get("messages") or [])[-120:] if isinstance(raw.get("messages"), list) else []:
+    _raw_messages = raw.get("messages") if isinstance(raw.get("messages"), list) else []
+    if len(_raw_messages) > 120:
+        # H-13 (1): truncation must be observable (dropped count + cid).
+        log.warning("pipeline.truncate field=messages conversation_id=%s kept=120 dropped=%d", cid, len(_raw_messages) - 120)
+    for m in _raw_messages[-120:]:
         if not isinstance(m, dict) or not m.get("content"):
             continue
         messages.append({
@@ -2035,7 +2065,7 @@ def get(ctx, route: str, query: dict):
         items.sort(key=lambda x: (not x["action_needed"], x["stage"] == "archived", x["updated"]), reverse=False)
         # Sort: action_needed first, then active non-archived, sorted by updated desc within groups
         items.sort(key=lambda x: (0 if x["action_needed"] else (2 if x["stage"] == "archived" else 1), -_ts(x["updated"])))
-        return {"items": items, "taxonomy": schema.taxonomy_payload(), "image_service": image_config(ctx), "workspace": current_workspace(ctx)}
+        return {"items": items, "taxonomy": schema.taxonomy_payload(), "image_service": public_image_config(ctx), "workspace": current_workspace(ctx)}
 
     if route == "workspace":
         return current_workspace(ctx)

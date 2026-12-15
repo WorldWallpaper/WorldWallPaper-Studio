@@ -1,0 +1,10 @@
+# Pinned runtime dependencies for WorldWallpaper Studio (H-16).
+# Source of truth: the versions currently installed in .venv, captured
+# with `.venv/bin/pip freeze` (cryptography/Pillow/uv only — the stdlib
+# does the rest). Regenerate after any deliberate upgrade:
+#   .venv/bin/pip freeze | grep -iE '^(cryptography|pillow|uv)=='
+# studio.sh verifies against this file and refuses to silently install
+# unpinned "latest" versions.
+cryptography==51.0.1
+pillow==13.0.0
+uv==0.13.15

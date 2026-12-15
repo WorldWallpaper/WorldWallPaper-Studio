@@ -87,6 +87,23 @@ import {
   type ToolCallRecord,
 } from './tools.js';
 
+/** H-08: per-turn usage totals (five pi-ai classes; all zero when the
+ * provider reports none). Cache hit rate is derived by consumers. */
+export interface TurnUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cacheWrite1h: number;
+}
+
+/** H-08: idle-eviction floor per retention tier (exported for tests). */
+export function effectiveIdleEvictMs(retention: 'short' | 'long', configured?: number): number {
+  if (configured === 0) return 0;
+  const floorMs = retention === 'long' ? 2 * 60 * 60 * 1000 : 30 * 60 * 1000;
+  return Math.max(configured ?? floorMs, floorMs);
+}
+
 export interface SidecarConfig {
   studioBaseUrl: string;
   studioToken?: string;
@@ -98,6 +115,18 @@ export interface SidecarConfig {
   maxQueue?: number;
   /** Idle eviction threshold ms (D-M8); 0 disables. Default 30 min. */
   idleEvictMs?: number;
+  /**
+   * H-08 prompt-cache retention knob. Enforcement path (chosen):
+   * PI_CACHE_RETENTION env passthrough — pi-ai's anthropic-messages
+   * resolves it itself (cacheRetention param > env > "short"), and
+   * CreateAgentSessionOptions has no session-level cacheRetention, so a
+   * per-request param would need plumbing through every prompt() call.
+   * The gateway injects the env at spawn; this field only drives the
+   * idle-eviction alignment below (eviction must not kill sessions the
+   * cache layer is still warming). Default stays "short" until usage
+   * metering (this same item) justifies flipping the default.
+   */
+  cacheRetention?: 'short' | 'long';
   /** Per-turn timeout ms (D-H5); default 170s < gateway 180s so the sidecar aborts first. */
   turnTimeoutMs?: number;
   /** Working directory handed to Pi sessions (project-local discovery). */
@@ -147,6 +176,9 @@ export type NormalizedEvent =
 export interface PromptResult {
   reply: string;
   tool_calls: ToolCallRecord[];
+  /** H-08: five-class usage totals for the turn (absent when no message
+   * carried usage). Log-only downstream — never persisted to records. */
+  usage?: TurnUsage;
   pending_interaction?: { kind: 'approval'; tool: string; error: { code: string; message: string; hint?: string } } | Record<string, unknown>;
   /**
    * Choice card (§1.3): parallel top-level field to pending_interaction —
@@ -174,6 +206,7 @@ interface TurnState {
   pending?: PromptResult['pending_interaction'];
   needsApproval?: PromptResult['pending_interaction'];
   question?: PromptResult['question_request'];
+  usage?: TurnUsage;
 }
 
 interface ConversationEntry {
@@ -258,7 +291,13 @@ export class SessionManagerRegistry {
     this.#cwd = config.cwd ?? process.cwd();
     this.#agentDir = mkdtempSync(join(tmpdir(), 'wwp-agent-sidecar-'));
     // D-M8: periodic idle eviction (default 30 min, never evict busy/queued).
-    const idleMs = config.idleEvictMs ?? 30 * 60 * 1000;
+    // H-08: eviction aligns with the cache retention tier — a "long" (1h)
+    // cache warmed by the library must not be abandoned by a 30-minute
+    // business eviction that regenerates sessionId/prefix. Floors:
+    // short >= 30min, long >= 2h. An explicit idleEvictMs still wins,
+    // but never below its tier floor unless 0 (disabled).
+    const retention = config.cacheRetention ?? (process.env.PI_CACHE_RETENTION === 'long' ? 'long' : 'short');
+    const idleMs = effectiveIdleEvictMs(retention, config.idleEvictMs);
     if (idleMs > 0) {
       this.#evictTimer = setInterval(() => this.evictIdle(idleMs), Math.min(idleMs, 5 * 60 * 1000));
       this.#evictTimer.unref?.();
@@ -492,11 +531,26 @@ export class SessionManagerRegistry {
   ): Promise<ConversationEntry> {
     const existing = this.#map.get(conversationId);
     if (existing) {
-      // Phase A (FINAL §5/A3): do NOT rebind here. The running turn owns
-      // the subscription sink via activeTurn; rebinding on arrival let a
-      // queued second prompt steal the first turn's events. Each run()
-      // installs its own sink when it starts executing.
-      return existing;
+      // FINAL §4.11 lazy-dispose entry check (the timeout branch defers
+      // here): a timed-out turn bumped the epoch and left TURN_TIMEOUT in
+      // entry.fatal, but the Pi session may still be streaming (abort is
+      // best-effort). Never reuse that session for the next prompt —
+      // dispose it (same teardown as dispose(): epoch-isolate, drop the
+      // map slot, clear the skill guard, unsubscribe, dispose) and fall
+      // through to create a fresh entry below.
+      const fatal = (existing as { fatal?: { code: string } }).fatal;
+      // The timeout branch sets this fatal together with the epoch++; its
+      // presence is the abandoned mark. (If the session already went
+      // idle, recreating is still the lazy-dispose contract.)
+      if (fatal?.code === 'TURN_TIMEOUT') {
+        this.dispose(conversationId);
+      } else {
+        // Phase A (FINAL §5/A3): do NOT rebind here. The running turn owns
+        // the subscription sink via activeTurn; rebinding on arrival let a
+        // queued second prompt steal the first turn's events. Each run()
+        // installs its own sink when it starts executing.
+        return existing;
+      }
     }
     // M17: concurrent first turns for one conversation share one creation.
     const inflight = this.#creating.get(conversationId);
@@ -627,7 +681,22 @@ export class SessionManagerRegistry {
         break;
       }
       case 'message_end': {
-        const message = event.message as { role?: string; stopReason?: string; errorMessage?: string };
+        const message = event.message as {
+          role?: string;
+          stopReason?: string;
+          errorMessage?: string;
+          usage?: Partial<Record<keyof TurnUsage, number>>;
+        };
+        // H-08: harvest usage into the running turn's accumulator.
+        if (message.role === 'assistant' && message.usage && entry.turn) {
+          const u = message.usage;
+          const acc = (entry.turn.usage ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cacheWrite1h: 0 });
+          acc.input += Number(u.input ?? 0) || 0;
+          acc.output += Number(u.output ?? 0) || 0;
+          acc.cacheRead += Number(u.cacheRead ?? 0) || 0;
+          acc.cacheWrite += Number(u.cacheWrite ?? 0) || 0;
+          acc.cacheWrite1h += Number(u.cacheWrite1h ?? 0) || 0;
+        }
         if (message.role === 'assistant' && (message.stopReason === 'error' || message.stopReason === 'aborted')) {
           entry.fatal ??= {
             code: message.stopReason === 'aborted' ? 'CANCELLED' : 'TURN_FAILED',
@@ -820,6 +889,7 @@ export class SessionManagerRegistry {
         return {
           reply: turnState.text,
           tool_calls: turnState.toolCalls,
+          ...(turnState.usage ? { usage: turnState.usage } : {}),
           ...(turnState.pending ? { pending_interaction: turnState.pending } : {}),
           ...(turnState.needsApproval ? { pending_interaction: turnState.needsApproval } : {}),
           ...(turnState.question ? { question_request: turnState.question } : {}),
@@ -837,6 +907,7 @@ export class SessionManagerRegistry {
         return {
           reply: turnState.text,
           tool_calls: turnState.toolCalls,
+          ...(turnState.usage ? { usage: turnState.usage } : {}),
           ...(turnState.pending ? { pending_interaction: turnState.pending } : {}),
           // Parity fix (§1.4): this fatal path previously dropped
           // needsApproval (present in the other two assemblies) — a
@@ -850,6 +921,7 @@ export class SessionManagerRegistry {
       return {
         reply: turnState.text,
         tool_calls: turnState.toolCalls,
+        ...(turnState.usage ? { usage: turnState.usage } : {}),
         ...(turnState.pending ? { pending_interaction: turnState.pending } : {}),
         ...(turnState.needsApproval ? { pending_interaction: turnState.needsApproval } : {}),
         ...(turnState.question ? { question_request: turnState.question } : {}),

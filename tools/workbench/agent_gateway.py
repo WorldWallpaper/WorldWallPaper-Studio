@@ -23,7 +23,8 @@ import urllib.request
 import uuid as _uuid_lib
 from pathlib import Path
 
-from . import pipeline, schema
+from . import agent_tools, pipeline, schema
+from .server import atomic_write
 
 _SIDECAR_PROC: subprocess.Popen | None = None
 
@@ -250,6 +251,13 @@ def _ensure_sidecar(ctx) -> bool:
     env["WWP_AGENT_SIDECAR_PORT"] = str(_sidecar_port())
     env["WWP_STUDIO_BASE_URL"] = f"http://127.0.0.1:{_studio_port(ctx)}"
     env["WWP_STUDIO_TOKEN"] = token
+    # H-08: cache-retention knob rides the library env (PI_CACHE_RETENTION,
+    # resolved by pi-ai anthropic-messages itself). Only forwarded when
+    # the operator set it upstream; we never invent a default tier here —
+    # the sidecar's alignment (eviction floors) keys off the same env.
+    _cache_retention = os.environ.get("PI_CACHE_RETENTION")
+    if _cache_retention in ("short", "long"):
+        env["PI_CACHE_RETENTION"] = _cache_retention
     # Capture child stdout/stderr to a log file (instead of DEVNULL) so a
     # failed spawn leaves actionable evidence instead of silent death.
     try:
@@ -267,7 +275,9 @@ def _ensure_sidecar(ctx) -> bool:
         _SIDECAR_LAST_ERROR = f"拉起 sidecar 失败（{node} {entry}）：{exc}"
         return False
     try:
-        _SIDECAR_PID_FILE.write_text(f"{_SIDECAR_PROC.pid}\n")
+        # H-13 (2): PID file via atomic_write (temp + rename), never a
+        # torn direct write a concurrent reader could half-observe.
+        atomic_write(_SIDECAR_PID_FILE, f"{_SIDECAR_PROC.pid}\n".encode("utf-8"))
     except OSError:
         pass
     # Cold start (Pi ModelRuntime.create) can take several seconds; allow up
@@ -362,6 +372,34 @@ def _sanitize_question_request(raw, cid: str = "") -> dict | None:
     if created_at:
         card["created_at"] = created_at
     return card
+
+
+_USAGE_KEYS = ("input", "output", "cacheRead", "cacheWrite", "cacheWrite1h")
+
+
+def _log_turn_usage(cid: str, body: dict) -> None:
+    """H-08: one structured usage line per turn to the gateway's existing
+    print channel (no Python logging system — deliberately the H-15-excluded
+    path). LOG ONLY: usage never enters conversation persistence (FINAL
+    §4.9 double-whitelist). Field whitelist is exactly conversation_id +
+    the five classes + cache hit rate; tokens/credentials never logged."""
+    usage = body.get("usage") if isinstance(body, dict) else None
+    if not isinstance(usage, dict):
+        return
+    vals = {}
+    for k in _USAGE_KEYS:
+        v = usage.get(k)
+        vals[k] = int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 0
+    total_in = vals["input"] + vals["cacheRead"]
+    hit = (vals["cacheRead"] / total_in) if total_in > 0 else 0.0
+    print(
+        "[agent_gateway] usage"
+        f" conversation_id={cid}"
+        f" input={vals['input']} output={vals['output']}"
+        f" cacheRead={vals['cacheRead']} cacheWrite={vals['cacheWrite']} cacheWrite1h={vals['cacheWrite1h']}"
+        f" cache_hit_rate={hit:.3f}",
+        flush=True,
+    )
 
 
 def _question_from_tool_calls(tool_calls) -> dict | None:
@@ -589,6 +627,11 @@ def post(ctx, route: str, data: dict):
         "skill_refs": skill_refs,
         # H4: references only (name/kind/url), never full data URLs.
         "attachments": _attachment_refs(attachments),
+        # H-05: one-line skill catalog (name/scope/description, stable
+        # order) from the same source list_skills serves; the sidecar
+        # injects it via hints into buildTurnContext — baked system
+        # prompt structure stays untouched.
+        "skills": agent_tools._skill_catalog(ctx),
     }
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     # H5: carry the derived sidecar auth header so /agent/prompt can verify
@@ -623,6 +666,7 @@ def post(ctx, route: str, data: dict):
     if question is None:
         question = _question_from_tool_calls(body.get("tool_calls") or [])
     if body.get("error"):
+        _log_turn_usage(cid, body)
         err = body.get("error") or {}
         msg = err.get("message") if isinstance(err, dict) else str(err)
         partial_reply = str(body.get("reply", "") or "")
@@ -641,6 +685,7 @@ def post(ctx, route: str, data: dict):
             rolled = _remove_last_user_turn(ctx, cid, content) or saved
         return {"ok": False, "error": msg or "智能体返回错误。", "conversation": rolled, "tool_calls": partial_calls, "reply": partial_reply, "question_request": question}
 
+    _log_turn_usage(cid, body)
     reply = str(body.get("reply", "") or "")
     tool_calls = body.get("tool_calls") or []
     pending = body.get("pending_interaction")

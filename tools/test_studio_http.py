@@ -165,6 +165,19 @@ class StudioHttpTest(unittest.TestCase):
         self.assertTrue(res['ok'], res)
         self.assertIn('data', res)
 
+    def test_gateway_payload_carries_stable_skill_catalog(self):
+        # H-05 (1): the gateway prompt payload carries `skills` from the
+        # same _skill_catalog source list_skills serves (stable order),
+        # and the sidecar reads body.skills into hints. Pin literals on
+        # both sides so a rename breaks loudly here.
+        from pathlib import Path as _P
+        repo = _P(__file__).resolve().parent
+        gateway_src = (repo / 'workbench' / 'agent_gateway.py').read_text(encoding='utf-8')
+        self.assertIn('"skills": agent_tools._skill_catalog(ctx)', gateway_src)
+        index_src = (repo / 'agent-sidecar' / 'src' / 'index.ts').read_text(encoding='utf-8')
+        self.assertIn('body.skills', index_src)
+        self.assertIn('skills:', index_src)
+
     def test_sidecar_token_header_required_when_configured(self):
         # Contract pin: the gateway always sends X-WWP-Sidecar-Token when a
         # token exists (agent_gateway.py headers), and the TS side checks

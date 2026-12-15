@@ -194,6 +194,19 @@ export function createSidecarServer(
           ...(str(body.current_work_id) ? { current_work_id: str(body.current_work_id) } : {}),
           ...(Array.isArray(body.skill_refs) ? { skill_refs: body.skill_refs.filter((s): s is string => typeof s === 'string') } : {}),
           ...(Array.isArray(body.attachments) ? { attachments: body.attachments } : {}),
+          // H-05: gateway-supplied one-line skill catalog -> hints.skills
+          // (buildTurnContext injects it; baked system prompt untouched).
+          ...(Array.isArray(body.skills)
+            ? {
+                skills: body.skills
+                  .filter(
+                    (s: unknown): s is { name: string; description: string; path?: string } =>
+                      !!s && typeof s === 'object' && typeof (s as { name?: unknown }).name === 'string' &&
+                      typeof (s as { description?: unknown }).description === 'string',
+                  )
+                  .map((s) => ({ name: s.name, description: s.description, ...(typeof s.path === 'string' ? { path: s.path } : {}) })),
+              }
+            : {}),
         };
         const wantJson =
           url.searchParams.get('format') === 'json' ||

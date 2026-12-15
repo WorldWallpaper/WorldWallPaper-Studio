@@ -4,10 +4,13 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
+
+log = logging.getLogger(__name__)
 
 SCHEMA_VERSION = 2
 STAGES = ("planning", "concept", "implementation", "tagging", "archived")
@@ -428,7 +431,11 @@ def normalize_record(raw: dict) -> dict:
     plan_digest = compute_plan_digest(attributes, plan)
 
     concepts = []
-    for c in (raw.get("concepts") or [])[:20]:
+    _raw_concepts = raw.get("concepts") or []
+    if isinstance(_raw_concepts, list) and len(_raw_concepts) > 20:
+        # H-13 (1): truncation must be observable (dropped count + wid).
+        log.warning("schema.truncate field=concepts wid=%s kept=20 dropped=%d", wid, len(_raw_concepts) - 20)
+    for c in _raw_concepts[:20]:
         if not isinstance(c, dict):
             continue
         role = c.get("role") if c.get("role") in ("概念图", "动作图") else "概念图"
@@ -492,7 +499,11 @@ def normalize_record(raw: dict) -> dict:
             pending_queue.append(normalize_pending_message(item))
 
     history = []
-    for h in (raw.get("history") or [])[-60:]:
+    _raw_history = raw.get("history") or []
+    if isinstance(_raw_history, list) and len(_raw_history) > 60:
+        # H-13 (1): truncation must be observable (dropped count + wid).
+        log.warning("schema.truncate field=history wid=%s kept=60 dropped=%d", wid, len(_raw_history) - 60)
+    for h in _raw_history[-60:]:
         if isinstance(h, dict):
             history.append(
                 {

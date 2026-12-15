@@ -12,6 +12,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -19,7 +20,6 @@ from urllib.parse import parse_qs, unquote, urlsplit
 
 WEB = Path(__file__).resolve().parent
 MODULES = {'skills', 'trends', 'pipeline', 'evolution', 'agent_tools', 'agent_gateway'}
-STATIC = {'index.html', 'studio.css', 'studio.mjs', 'skills.mjs', 'trends.mjs', 'pipeline.mjs', 'trends.css', 'pipeline.css'}
 IMAGE_TYPES = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.png': 'image/png', '.gif': 'image/gif'}
 MAX_REQUEST = 24 * 1024 * 1024
 
@@ -81,11 +81,21 @@ def cancel_procs(prefix: str) -> int:
     return killed
 
 
+def _dev_reload_enabled() -> bool:
+    # H-16: per-request hot reload is a DEV convenience only. Production
+    # (default) never reloads: editing a file mid-flight previously 500'd
+    # in-flight requests and split module versions across pooled threads.
+    # Set WWP_DEV_RELOAD=1 to re-enable mtime-based reload for the closure.
+    return os.environ.get("WWP_DEV_RELOAD") == "1"
+
+
 def _load_module(module_name: str):
     # D-M2: pipeline must be in the reload closure — previously only this
     # module's own {schema,chat_threads,delivery_checks,evolution} were
     # watched, so agent/pipeline long-runs kept stale pipeline code while
     # schema hot-reloaded (version split). 'pipeline' is always revalidated.
+    # H-16: the mtime reload above runs only when _dev_reload_enabled();
+    # production imports are resolved once and cached by the interpreter.
     deps = ('schema', 'chat_threads', 'delivery_checks', 'evolution', 'pipeline', 'projects', module_name)
     for dep in dict.fromkeys(deps):
         py_file = WEB / f'{dep}.py'
@@ -93,6 +103,8 @@ def _load_module(module_name: str):
             continue
         mtime = py_file.stat().st_mtime_ns
         mod = importlib.import_module('.' + dep, __package__)
+        if not _dev_reload_enabled():
+            continue
         prev = _MODULE_MTIMES.get(dep)
         if prev is not None and prev != mtime:
             mod = importlib.reload(mod)
@@ -120,9 +132,18 @@ def revision(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+LOCK_TIMEOUT_SEC = 10.0
+_PROC_GUARD_REFS: dict[str, int] = {}
+
+
 @contextmanager
 def record_lock(path):
-    """Reentrant per-thread and cross-process file lock."""
+    """Reentrant per-thread and cross-process file lock.
+
+    H-16: acquisition is bounded (LOCK_TIMEOUT_SEC). A holder that hangs
+    can no longer deadlock every later thread forever — the waiter
+    raises Conflict (handle() maps it to 409 + {error}, the existing
+    structured shape) instead of blocking without limit."""
     key = revision(os.path.normcase(str(path.resolve())).encode())
     held = getattr(_THREAD_LOCKS, "held", None)
     if held is None:
@@ -136,28 +157,101 @@ def record_lock(path):
         return
     with _PROC_GUARDS_LOCK:
         tlock = _PROC_GUARDS.setdefault(key, threading.RLock())
+        _PROC_GUARD_REFS[key] = _PROC_GUARD_REFS.get(key, 0) + 1
     lock = Path(tempfile.gettempdir()) / ("wwp-record-" + key + ".lock")
-    with tlock, lock.open("a+b") as handle:
-        if os.name == "nt":
-            import msvcrt
-            if lock.stat().st_size == 0:
-                handle.write(b"\0")
-                handle.flush()
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(handle, fcntl.LOCK_EX)
-        held[key] = 1
-        try:
-            yield
-        finally:
-            held.pop(key, None)
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    # The in-process guard is acquired first and is where a hung holder
+    # actually blocks same-process waiters — bound it with the same
+    # deadline, otherwise the flock poll below never gets to run.
+    if not tlock.acquire(timeout=LOCK_TIMEOUT_SEC):
+        with _PROC_GUARDS_LOCK:
+            refs = _PROC_GUARD_REFS.get(key, 0) - 1
+            if refs <= 0:
+                _PROC_GUARD_REFS.pop(key, None)
+                _PROC_GUARDS.pop(key, None)
             else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+                _PROC_GUARD_REFS[key] = refs
+        raise Conflict(f"记录锁等待超时（>{LOCK_TIMEOUT_SEC:.0f}s），请稍后重试。")
+    try:
+        with lock.open("a+b") as handle:
+            if os.name == "nt":
+                # msvcrt LK_LOCK blocks (with internal retries) and has no
+                # non-blocking variant portable here; keep semantics.
+                import msvcrt
+                if lock.stat().st_size == 0:
+                    handle.write(b"\0")
+                    handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+            else:
+                import fcntl
+                deadline = time.monotonic() + LOCK_TIMEOUT_SEC
+                while True:
+                    try:
+                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise Conflict(f"记录锁等待超时（>{LOCK_TIMEOUT_SEC:.0f}s），请稍后重试。")
+                        time.sleep(0.05)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                if os.name == "nt":
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+    finally:
+        tlock.release()
+        # H-16: drop the per-path guard once no thread references it.
+        with _PROC_GUARDS_LOCK:
+            refs = _PROC_GUARD_REFS.get(key, 0) - 1
+            if refs <= 0:
+                _PROC_GUARD_REFS.pop(key, None)
+                _PROC_GUARDS.pop(key, None)
+            else:
+                _PROC_GUARD_REFS[key] = refs
+
+
+def _fsync_dir(dirpath: Path) -> None:
+    """H-13 (4): fsync the parent directory after rename so the directory
+    entry itself is durable (a power loss otherwise can lose the rename
+    even though the file contents were fsynced). Best-effort: platforms
+    that cannot open a directory fd simply skip."""
+    try:
+        fd = os.open(str(dirpath), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+_ORPHAN_TMP_PREFIX = "tmp"
+
+
+def cleanup_orphan_temps(dirpath: Path) -> int:
+    """H-13 (4): sweep leftover NamedTemporaryFile orphans (prefix ``tmp``)
+    from a data directory. Callers run this at boot paths only; failures
+    are ignored so a sweep never blocks startup. Returns files removed."""
+    removed = 0
+    try:
+        entries = list(dirpath.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        if entry.is_file() and entry.name.startswith(_ORPHAN_TMP_PREFIX):
+            try:
+                entry.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 def atomic_write(path: Path, data: bytes):
@@ -174,6 +268,7 @@ def atomic_write(path: Path, data: bytes):
             raise
     try:
         os.replace(temp, path)
+        _fsync_dir(path.parent)
     finally:
         temp.unlink(missing_ok=True)
 

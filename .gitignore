@@ -31,3 +31,8 @@ venv/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Runtime data (H-16): conversations, trend thumbs, check screenshots —
+# generated state, never source. Tracked copies were untracked with
+# `git rm -r --cached studio/` (working-tree files kept).
+studio/

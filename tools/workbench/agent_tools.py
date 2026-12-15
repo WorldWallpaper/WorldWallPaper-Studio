@@ -52,6 +52,36 @@ def _ok(data):
     return {"ok": True, "data": data}
 
 
+# H-07: in-process async draft handles (draft_plan/draft_catalog).
+# NO new persisted fields: results live only in this table for the
+# process lifetime; a restart drops pending handles exactly like the
+# pool futures they wrap. get_job_status(job_id) reads back the row.
+_DRAFT_HANDLES: dict = {}
+import threading as _threading
+_DRAFT_HANDLES_LOCK = _threading.Lock()
+
+
+def _new_draft_handle(kind: str, wid: str) -> str:
+    import uuid as _uuid
+    job_id = f"draft_{_uuid.uuid4().hex[:16]}"
+    with _DRAFT_HANDLES_LOCK:
+        _DRAFT_HANDLES[job_id] = {"kind": kind, "wid": wid, "status": "running", "data": None, "error": None}
+    return job_id
+
+
+def _finish_draft_handle(job_id: str, data: dict | None = None, error: str | None = None) -> None:
+    with _DRAFT_HANDLES_LOCK:
+        row = _DRAFT_HANDLES.get(job_id)
+        if row is None:
+            return
+        if error is not None:
+            row["status"] = "failed"
+            row["error"] = error
+        else:
+            row["status"] = "complete"
+            row["data"] = data
+
+
 def _err(exc: ToolError):
     e = {"code": exc.code, "message": exc.message, "hint": exc.hint, "retryable": exc.retryable}
     if exc.fields:
@@ -268,6 +298,23 @@ def _skill_base(ctx) -> Path:
     return projects.STUDIO / ".agents" / "skills"
 
 
+# H-05: only project-domain skills enter the agent catalog. Basis: the
+# agent crafts wallpapers — its skill surface is the studio's own
+# .agents/skills shipped with the product for that craft. Unrelated
+# global skills that merely happen to live in the same directory (e.g.
+# wsl-borrow-windows-env, a host-env helper) must not pollute the model
+# catalog or satisfy craft guards. A new project skill joins by being
+# one of these prefixes or an exact name below — explicit, never globbed.
+_PROJECT_SKILL_PREFIXES = ("wallpaper-", "worldwallpaper-")
+_PROJECT_SKILL_NAMES = frozenset({
+    "wallpaper-concept-art",
+    "worldwallpaper-authoring",
+    "worldwallpaper-catalog",
+    "worldwallpaper-evolution",
+    "worldwallpaper-planning",
+})
+
+
 def _skill_catalog(ctx) -> list[dict]:
     base = _skill_base(ctx)
     out: list[dict] = []
@@ -277,15 +324,30 @@ def _skill_catalog(ctx) -> list[dict]:
         if not path.is_file():
             continue
         name = path.parent.name
+        # H-05 allowlist filter (see basis above): directory name and the
+        # frontmatter name must both be project-domain.
+        if name not in _PROJECT_SKILL_NAMES and not name.startswith(_PROJECT_SKILL_PREFIXES):
+            continue
         try:
             body = path.read_text("utf-8-sig")
         except (OSError, UnicodeError):
             body = ""
+        fm_name = skills_mod.field(body, "name", name)
+        if fm_name not in _PROJECT_SKILL_NAMES and not fm_name.startswith(_PROJECT_SKILL_PREFIXES):
+            continue
+        # H-05: catalog descriptions are short lines (<=200 chars); the
+        # full body still loads via load_skill on demand.
+        description = skills_mod.field(body, "description", "")
+        description = " ".join(description.split())
+        if len(description) > 200:
+            description = description[:200]
         out.append({
-            "name": skills_mod.field(body, "name", name),
-            "description": skills_mod.field(body, "description", ""),
+            "name": fm_name,
+            "description": description,
             "path": f".agents/skills/{name}/SKILL.md",
         })
+    # Stable order (also the catalog's cache-friendly prefix order).
+    out.sort(key=lambda item: item["name"])
     return out
 
 
@@ -293,16 +355,28 @@ def list_skills(ctx, params: dict, conversation_id: str) -> dict:
     return _ok({"skills": _skill_catalog(ctx)})
 
 
+def _normalize_skill_name(raw: str) -> str:
+    """H-05 unified id: accept bare names and ``scope/name`` (the format
+    skills.py entries() emits and the UI passes in skill_refs), strip the
+    scope prefix; the bare name is the canonical key everywhere."""
+    text = (raw or "").strip()
+    if "/" in text:
+        _scope, _sep, rest = text.partition("/")
+        text = rest
+    return text
+
+
 def load_skill(ctx, params: dict, conversation_id: str) -> dict:
-    name = schema.clean_str(params.get("name", ""), 120)
-    if not name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", name) or "/" in name or "\\" in name or ".." in name:
+    raw = schema.clean_str(params.get("name", ""), 120)
+    name = _normalize_skill_name(raw)
+    if not name or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", name) or "\\" in name or ".." in name:
         raise ToolError("VALIDATION_FAILED", "技能 name 不合法。", fields={"name": "只能是 list_skills 返回过的技能名，不接受路径"})
     base = _skill_base(ctx)
     catalog = {item["name"]: item for item in _skill_catalog(ctx)}
     item = catalog.get(name)
     if item is None:
         raise ToolError("VALIDATION_FAILED", f"技能 {name} 不存在。", hint="先调用 list_skills 查看可用技能目录，再用返回的 name 调用 load_skill。", fields={"name": "未知技能名"})
-    path = base / name / "SKILL.md"
+    path = base / item["path"].removeprefix(".agents/skills/").removesuffix("/SKILL.md") / "SKILL.md"
     try:
         resolved = path.resolve()
         if not resolved.is_file() or not resolved.is_relative_to(base.resolve()):
@@ -341,7 +415,7 @@ def list_wallpapers(ctx, params: dict, conversation_id: str) -> dict:
 def get_wallpaper(ctx, params: dict, conversation_id: str) -> dict:
     wid = _require_wid(params)
     rec = _load(ctx, wid)
-    return _ok({
+    data = {
         "wid": wid,
         "stage": rec.get("stage"),
         "version": rec.get("version"),
@@ -352,7 +426,16 @@ def get_wallpaper(ctx, params: dict, conversation_id: str) -> dict:
         "jobs": rec.get("jobs"),
         "pending_interactions": pipeline.derive_pending_interactions(ctx, wid, rec, None),
         "pending_queue": rec.get("pending_queue") or [],
-    })
+    }
+    # H-06: optional fields subset. Default (absent) is the full payload.
+    # The judge keys wid/stage/version/plan_digest are ALWAYS present so
+    # a fields-limited read can still drive revise_plan preconditions.
+    fields = params.get("fields")
+    if isinstance(fields, list) and fields:
+        wanted = {schema.clean_str(f, 64) for f in fields if isinstance(f, str)}
+        keep = wanted | {"wid", "stage", "version", "plan_digest"}
+        data = {k: v for k, v in data.items() if k in keep}
+    return _ok(data)
 
 
 def create_wallpaper(ctx, params: dict, conversation_id: str) -> dict:
@@ -545,16 +628,33 @@ def draft_plan(ctx, params: dict, conversation_id: str) -> dict:
         _refs(ctx, params, wid)
         if rec.get("stage") not in ("planning",):
             raise ToolError("STAGE_NOT_ALLOWED", f"当前阶段 {rec.get('stage')} 不能起草规划修订；请先确认阶段。")
+        job_id = _new_draft_handle("draft_plan", wid)
+        rec_snapshot = copy.deepcopy(rec)
+
+        def _work_rev():
+            try:
+                new_attrs, new_plan, reply = pipeline.draft_plan_candidate(ctx, rec=rec_snapshot, instruction=instruction)
+                _finish_draft_handle(job_id, {"wid": wid, "attributes": new_attrs, "plan": new_plan, "reply_summary": reply})
+            except pipeline.PipelineError as exc:
+                _finish_draft_handle(job_id, error=str(exc))
+            except Exception as exc:  # keep the handle terminal, never stuck running
+                _finish_draft_handle(job_id, error=f"草稿生成失败：{exc}")
+
+        pipeline.DRAFT_POOL.submit(_work_rev)
+        return _ok({"wid": wid, "job_id": job_id, "status": "running", "pending": True})
+    job_id = _new_draft_handle("draft_plan", "")
+
+    def _work_new():
         try:
-            new_attrs, new_plan, reply = pipeline.draft_plan_candidate(ctx, rec=copy.deepcopy(rec), instruction=instruction)
+            new_attrs, new_plan, reply = pipeline.draft_plan_candidate(ctx, idea=idea)
+            _finish_draft_handle(job_id, {"attributes": new_attrs, "plan": new_plan, "reply_summary": reply})
         except pipeline.PipelineError as exc:
-            raise ToolError("VALIDATION_FAILED", str(exc))
-        return _ok({"wid": wid, "attributes": new_attrs, "plan": new_plan, "reply_summary": reply})
-    try:
-        new_attrs, new_plan, reply = pipeline.draft_plan_candidate(ctx, idea=idea)
-    except pipeline.PipelineError as exc:
-        raise ToolError("VALIDATION_FAILED", str(exc))
-    return _ok({"attributes": new_attrs, "plan": new_plan, "reply_summary": reply})
+            _finish_draft_handle(job_id, error=str(exc))
+        except Exception as exc:
+            _finish_draft_handle(job_id, error=f"草稿生成失败：{exc}")
+
+    pipeline.DRAFT_POOL.submit(_work_new)
+    return _ok({"job_id": job_id, "status": "running", "pending": True})
 
 
 def generate_concept(ctx, params: dict, conversation_id: str) -> dict:
@@ -679,11 +779,20 @@ def draft_catalog(ctx, params: dict, conversation_id: str) -> dict:
     rec = _load(ctx, wid)
     if rec.get("stage") != "tagging":
         raise ToolError("STAGE_NOT_ALLOWED", f"当前阶段 {rec.get('stage')} 不能起草标签；请先完成实施与测试进入 tagging。")
-    try:
-        new_cat, reply = pipeline.draft_catalog_candidate(ctx, copy.deepcopy(rec), instruction)
-    except pipeline.PipelineError as exc:
-        raise ToolError("VALIDATION_FAILED", str(exc))
-    return _ok({"wid": wid, "catalog": new_cat, "reply_summary": reply})
+    job_id = _new_draft_handle("draft_catalog", wid)
+    rec_snapshot = copy.deepcopy(rec)
+
+    def _work_cat():
+        try:
+            new_cat, reply = pipeline.draft_catalog_candidate(ctx, rec_snapshot, instruction)
+            _finish_draft_handle(job_id, {"wid": wid, "catalog": new_cat, "reply_summary": reply})
+        except pipeline.PipelineError as exc:
+            _finish_draft_handle(job_id, error=str(exc))
+        except Exception as exc:
+            _finish_draft_handle(job_id, error=f"草稿生成失败：{exc}")
+
+    pipeline.DRAFT_POOL.submit(_work_cat)
+    return _ok({"wid": wid, "job_id": job_id, "status": "running", "pending": True})
 
 
 def run_checks(ctx, params: dict, conversation_id: str) -> dict:
@@ -720,10 +829,26 @@ def run_checks(ctx, params: dict, conversation_id: str) -> dict:
 
 
 def get_job_status(ctx, params: dict, conversation_id: str) -> dict:
+    job_id = schema.clean_str(params.get("job_id", ""), 96)
+    # H-07: draft handles resolve from the in-process table first (their
+    # wid may be empty for create-mode drafts); record-backed jobs fall
+    # through to the wid-scoped history below.
+    if job_id.startswith("draft_"):
+        with _DRAFT_HANDLES_LOCK:
+            row = dict(_DRAFT_HANDLES.get(job_id) or {})
+        if row:
+            out = {"job_id": job_id, "kind": row.get("kind", ""), "status": row.get("status", "unknown"), "running": row.get("status") == "running"}
+            if row.get("wid"):
+                out["wid"] = row["wid"]
+            if row.get("data") is not None:
+                out["result"] = row["data"]
+            if row.get("error"):
+                out["error"] = row["error"]
+            return _ok(out)
+        return _fail("TOOL_UNAVAILABLE", f"草稿句柄 {job_id} 不存在或进程已重启丢失。", hint="重新调用 draft_plan/draft_catalog 获取新句柄。")
     wid = _require_wid(params)
     rec = _load(ctx, wid)
     status = _job_status(ctx, wid, rec)
-    job_id = schema.clean_str(params.get("job_id", ""), 96)
     if job_id:
         rows = pipeline.build_job_history(rec)
         match = [r for r in rows if job_id in (r.get("id", "")) or job_id == r.get("kind", "")]

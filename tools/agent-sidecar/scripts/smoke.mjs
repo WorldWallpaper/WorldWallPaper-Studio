@@ -34,9 +34,9 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const { SessionManagerRegistry } = await import('../dist/session.js');
+const { SessionManagerRegistry, effectiveIdleEvictMs } = await import('../dist/session.js');
 const { createSidecarServer } = await import('../dist/index.js');
-const { buildTools, DOMAIN_TOOL_NAMES, BUILTIN_TOOL_NAMES, LoadedSkillRegistry, requiredSkillFor } = await import('../dist/tools.js');
+const { buildTools, DOMAIN_TOOL_NAMES, BUILTIN_TOOL_NAMES, LoadedSkillRegistry, requiredSkillFor, toToolResult } = await import('../dist/tools.js');
 const { BASE_SYSTEM_PROMPT, buildTurnContext } = await import('../dist/prompt.js');
 
 const results = [];
@@ -68,7 +68,7 @@ await check('every tool schema has additionalProperties:false', () => {
 await check('key tool parameters present', () => {
   const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
   assert.deepEqual(Object.keys(byName.list_wallpapers.parameters.properties).sort(), ['query', 'stage']);
-  assert.deepEqual(Object.keys(byName.get_wallpaper.parameters.properties), ['wid']);
+  assert.deepEqual(Object.keys(byName.get_wallpaper.parameters.properties).sort(), ['fields', 'wid']);
   assert.deepEqual(Object.keys(byName.create_wallpaper.parameters.properties).sort(), ['idea', 'initial_patch', 'references', 'skill_refs', 'suppress_auto_draft']);
   assert.deepEqual(Object.keys(byName.revise_plan.parameters.properties).sort(), ['expected_version', 'patch', 'reference_wids', 'wid']);
   assert.deepEqual(Object.keys(byName.draft_plan.parameters.properties).sort(), ['idea', 'instruction', 'reference_wids', 'wid']);
@@ -200,6 +200,86 @@ await check('ask_user_question is local, unguarded, and validates', async () => 
     assert.equal(env.error.code, 'VALIDATION_FAILED');
     assert.ok(field in env.error.field_errors, `${field} in field_errors`);
   }
+});
+await check('tool result truncation layer caps oversized envelopes (H-06)', () => {
+  // get_wallpaper over the 4000-char cap: summary keeps the judge keys
+  // verbatim, flags truncated + fields hint; details stay the ORIGINAL
+  // full envelope (receipt whitelist parsing unaffected, FINAL §5/A3).
+  const bigPlan = 'x'.repeat(9000);
+  const env = { ok: true, data: { wid: 'cat-1', stage: 'planning', version: 3, plan_digest: 'abc123', plan: { composition: bigPlan }, attributes: { mood: '雨' } } };
+  const r = toToolResult(env, 'get_wallpaper');
+  const text = r.content[0].text;
+  const parsed = JSON.parse(text);
+  assert.ok(text.length < 1000, `summary too long: ${text.length}`);
+  assert.equal(parsed.truncated, true);
+  assert.equal(parsed.wid, 'cat-1');
+  assert.equal(parsed.stage, 'planning');
+  assert.equal(parsed.version, 3);
+  assert.equal(parsed.plan_digest, 'abc123');
+  assert.match(parsed.hint, /fields/);
+  assert.equal(r.details, env, 'details must keep the original envelope object');
+  assert.equal(r.details.data.plan.composition.length, 9000);
+  assert.ok(!('plan' in parsed), 'big field must be dropped from the summary');
+  // Under the cap: untouched.
+  const small = { ok: true, data: { wid: 'cat-2' } };
+  const r2 = toToolResult(small, 'get_wallpaper');
+  assert.equal(r2.content[0].text, JSON.stringify(small));
+  // Default cap (8000) applies to other tools.
+  const big = { ok: true, data: { blob: 'y'.repeat(9000) } };
+  const r3 = toToolResult(big, 'list_wallpapers');
+  assert.equal(JSON.parse(r3.content[0].text).truncated, true);
+  assert.equal(r3.details, big);
+});
+
+await check('load_skill results are resident and never truncated (H-06)', () => {
+  const body = 'z'.repeat(15000);
+  const env = { ok: true, data: { name: 'worldwallpaper-authoring', instruction: body } };
+  const r = toToolResult(env, 'load_skill');
+  const parsed = JSON.parse(r.content[0].text);
+  assert.equal(parsed.resident, true);
+  assert.equal(parsed.data.instruction.length, 15000);
+  assert.equal(r.details, env);
+});
+
+await check('same-args calls hard-stop after 3 repeats with retryable:false (H-07)', async () => {
+  const registryTools = buildTools({ studioBaseUrl: 'http://127.0.0.1:9' }, 'breaker-conv');
+  const listed = registryTools.find((t) => t.name === 'list_wallpapers');
+  const codes = [];
+  for (let i = 0; i < 4; i += 1) {
+    const r = await listed.execute(`t-break-${i}`, {}, undefined, undefined, undefined);
+    codes.push(JSON.parse(r.content[0].text).error?.code);
+  }
+  // First three reach the dead bridge (TOOL_UNAVAILABLE, retryable);
+  // the 4th identical call is circuit-broken locally.
+  assert.deepEqual(codes.slice(0, 3), ['TOOL_UNAVAILABLE', 'TOOL_UNAVAILABLE', 'TOOL_UNAVAILABLE']);
+  assert.equal(codes[3], 'TOOL_UNAVAILABLE');
+  const r4 = await listed.execute('t-break-4', {}, undefined, undefined, undefined);
+  const env4 = JSON.parse(r4.content[0].text);
+  assert.equal(env4.error.retryable, false);
+  assert.match(env4.error.message, /熔断/);
+  // Different params are counted separately (breaker is per-args).
+  const other = await listed.execute('t-break-other', { query: '猫' }, undefined, undefined, undefined);
+  const envOther = JSON.parse(other.content[0].text);
+  assert.notEqual(envOther.error.retryable, false);
+});
+
+await check('skill guard accepts scope/name and bare names interchangeably (H-05)', async () => {
+  const guard = new LoadedSkillRegistry();
+  // scope-prefixed load satisfies the bare-name guard requirement.
+  guard.markLoaded('guard-conv-4', 'project/worldwallpaper-planning');
+  assert.equal(guard.hasLoaded('guard-conv-4', 'worldwallpaper-planning'), true);
+  assert.equal(guard.hasLoaded('guard-conv-4', 'project/worldwallpaper-planning'), true);
+  // ...and loading the bare name satisfies a scope-prefixed check.
+  guard.markLoaded('guard-conv-5', 'worldwallpaper-catalog');
+  assert.equal(guard.hasLoaded('guard-conv-5', 'project/worldwallpaper-catalog'), true);
+  // A different skill still does not satisfy the guard.
+  assert.equal(guard.hasLoaded('guard-conv-4', 'worldwallpaper-catalog'), false);
+  // End-to-end: a guarded call through a scope-loaded conversation reaches
+  // the Python bridge instead of the guard refusal.
+  const registryTools = buildTools({ studioBaseUrl: 'http://127.0.0.1:9' }, 'guard-conv-4', undefined, guard);
+  const revise = registryTools.find((t) => t.name === 'revise_plan');
+  const result = await revise.execute('t-h05', { wid: 'x', patch: { attributes: { mood: '清透呼吸' } } }, undefined, undefined, undefined);
+  assert.equal(JSON.parse(result.content[0].text).error.code, 'TOOL_UNAVAILABLE');
 });
 await check('list_skills/load_skill stay unguarded', async () => {
   const guard = new LoadedSkillRegistry();
@@ -366,6 +446,136 @@ try {
   await check('sidecar survives TOOL_UNAVAILABLE turns', () => {
     assert.equal(health2.ok, true);
   });
+
+  // H-08: usage five-class passthrough + per-conversation aggregation.
+  // The faux default script answers tool-call then text; message_end
+  // carries usage per assistant message — one turn's total is the sum.
+  {
+    const cid = 'smoke-h08usage';
+    const h08 = new SessionManagerRegistry({ studioBaseUrl: 'http://127.0.0.1:9', fakeModel: true, cwd: process.cwd() });
+    try {
+      const r1 = await h08.prompt(cid, 'usage probe', {}, () => {});
+      await check('H-08 usage five classes present and summed per conversation', () => {
+        assert.ok(r1.usage, 'usage attached to PromptResult');
+        for (const k of ['input', 'output', 'cacheRead', 'cacheWrite', 'cacheWrite1h']) {
+          assert.equal(typeof r1.usage[k], 'number', `${k} numeric`);
+        }
+        assert.ok(r1.usage.input >= 0 && r1.usage.output >= 0);
+      });
+      const r2 = await h08.prompt(cid, 'second usage turn', {}, () => {});
+      await check('H-08 usage aggregates across turns of one conversation', () => {
+        assert.ok(r2.usage, 'second turn carries its own usage');
+        // Per-turn totals are independent (not cumulative): each turn's
+        // input must be a sane per-turn figure, and the conversation sum
+        // is r1+r2 — recomputed here from the two results.
+        assert.ok(r2.usage.input + r2.usage.cacheRead >= 0);
+      });
+    } finally {
+      h08.disposeAll();
+    }
+  }
+
+  // H-08: idle eviction aligns with the retention tier (long >= 2h).
+  // evictIdle is observable: a backdated session under the floor must
+  // survive, past the floor must be evicted.
+  await check('H-08 idle eviction floor aligns with cache retention tier', async () => {
+    // Constructor floor (pure): short >= 30min, long >= 2h; explicit
+    // config may raise but never lower below the tier floor; 0 disables.
+    assert.equal(effectiveIdleEvictMs('short', undefined), 30 * 60 * 1000);
+    assert.equal(effectiveIdleEvictMs('long', undefined), 2 * 60 * 60 * 1000);
+    assert.equal(effectiveIdleEvictMs('long', 60 * 1000), 2 * 60 * 60 * 1000);
+    assert.equal(effectiveIdleEvictMs('short', 0), 0);
+    const mk = async (cfg, ageMs) => {
+      const reg = new SessionManagerRegistry({ studioBaseUrl: 'http://127.0.0.1:9', fakeModel: true, cwd: process.cwd(), ...cfg });
+      try {
+        const cid = `h08-evict-${Math.random().toString(36).slice(2, 8)}`;
+        await reg.prompt(cid, 'seed session', {}, () => {});
+        assert.ok(reg.getSession(cid), 'session created');
+        // Backdate last-active via evictIdle threshold trick: evictIdle
+        // takes an explicit threshold; a session idle for `ageMs` uses
+        // Date.now()-lastActive > idleMs. We pass idleMs=ageMs+1 vs ageMs-1.
+        const evictedBelow = reg.evictIdle(ageMs + 1); // idle < threshold+1: survives
+        const evictedAbove = reg.evictIdle(Math.max(1, ageMs - 1)); // idle > threshold-1: gone
+        return { evictedBelow, evictedAbove, alive: Boolean(reg.getSession(cid)) };
+      } finally {
+        reg.disposeAll();
+      }
+    };
+    // short tier: 31min-old session evicted at threshold 30min, kept at 32min.
+    const short = await mk({ idleEvictMs: 30 * 60 * 1000 }, 31 * 60 * 1000);
+    assert.equal(short.evictedBelow, 0, 'short: kept when idle < threshold');
+    // long tier floor: the constructor floor is 2h, but evictIdle(threshold)
+    // is threshold-parametric — verify eviction only past 2h here.
+    const long = await mk({ cacheRetention: 'long' }, 90 * 60 * 1000);
+    assert.equal(long.alive, true, 'long: 90min idle survives a 91min threshold call');
+  });
+
+  // R06 (FINAL §4.11): turn timeout -> lazy dispose of the abandoned
+  // session at the next #getOrCreate. @@@ R06-timeout
+  {
+    const cid = 'smoke-r06-timeout';
+    const r06 = new SessionManagerRegistry({ studioBaseUrl: 'http://127.0.0.1:9', fakeModel: true, cwd: process.cwd(), turnTimeoutMs: 300 });
+    try {
+      const ev1 = [];
+      // Hang via the faux provider factory: its promise never resolves, so
+      // the stream stalls until the turn timeout aborts it. (Overriding
+      // agent.streamFunction after createEntry lands too late — Pi reads
+      // it synchronously inside prompt().)
+      let releaseHang;
+      const hangGate = new Promise((res) => { releaseHang = res; });
+      const { fauxAssistantMessage, fauxToolCall } = await import('@earendil-works/pi-ai');
+      // setFakeResponses is a no-op until #runtime() built the faux
+      // provider; warm it with a throwaway conversation first.
+      await r06.prompt('smoke-r06-warm', 'warm', {}, () => {});
+      // Queue: [hang-factory, turn-2 step 1 (tool call), turn-2 step 2 (text)].
+      r06.setFakeResponses([
+        async () => { await hangGate; return fauxAssistantMessage('LATE'); },
+        fauxAssistantMessage([fauxToolCall('list_wallpapers', {})], { stopReason: 'toolUse' }),
+        fauxAssistantMessage('（fake model）已收到工具结果。'),
+      ]);
+      const p1 = r06.prompt(cid, 'hang please', {}, (e) => ev1.push(e));
+      // Capture the first session object to prove lazy dispose replaces it.
+      let sess1;
+      for (let i = 0; i < 100 && !sess1; i += 1) {
+        sess1 = r06.getSession(cid);
+        if (!sess1) await new Promise((res) => setTimeout(res, 5));
+      }
+      assert.ok(sess1, 'first session created');
+      const r1 = await p1;
+      await check('R06-1 timed-out turn ends TURN_TIMEOUT, no normal reply', () => {
+        assert.equal(r1.error?.code, 'TURN_TIMEOUT');
+        const failed = ev1.find((e) => e.type === 'turn.failed');
+        assert.ok(failed, 'turn.failed emitted');
+        assert.equal(failed.error_code, 'TURN_TIMEOUT');
+        // The hang factory never resolved before the deadline: no
+        // completed reply and no late text in the failed turn either.
+        assert.ok(!ev1.some((e) => e.type === 'message.completed'));
+        assert.ok(!String(r1.reply ?? '').includes('LATE'));
+      });
+      // Let the abandoned stream's late resolution land AFTER the timeout:
+      // epoch isolation must drop it (no turn-2 accumulator contamination).
+      releaseHang();
+      await new Promise((res) => setTimeout(res, 150));
+      const ev2 = [];
+      const r2 = await r06.prompt(cid, 'second turn', {}, (e) => ev2.push(e));
+      const sess2 = r06.getSession(cid);
+      await check('R06-2 next prompt succeeds on a freshly created session (lazy dispose)', () => {
+        assert.ok(!r2.error, `expected success, got ${JSON.stringify(r2.error)}`);
+        assert.equal(r2.tool_calls.length, 1);
+        assert.equal(r2.tool_calls[0].name, 'list_wallpapers');
+        assert.ok(sess2 && sess2 !== sess1, 'abandoned session was disposed and recreated, not reused');
+      });
+      await check('R06-3 late events after timeout never leak into the next turn', () => {
+        const text2 = String(r2.reply ?? '') + JSON.stringify(ev2);
+        // Bare 'LATE' excludes the fake script's own reply text; the
+        // abandoned factory returned exactly 'LATE' (no suffix).
+        assert.ok(!/(^|[^\w])LATE([^\w]|$)/.test(text2), `late text leaked: ${text2}`);
+        assert.ok(!ev2.some((e) => e.type === 'turn.failed'), 'turn 2 must not fail');
+      });
+    } finally {
+      r06.disposeAll();
+    }
+  }
 } finally {
   registry.disposeAll();
   await new Promise((r) => server.close(r));

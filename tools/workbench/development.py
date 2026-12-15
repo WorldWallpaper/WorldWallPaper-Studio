@@ -3,16 +3,105 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import wwp_pack
 from . import projects
 from . import chat_threads, delivery_checks, evolution, pipeline, trends
-from .server import Context, atomic_write, record_lock, register_proc, unregister_proc
+from .server import Context, atomic_write, kill_process_tree, record_lock, register_proc, unregister_proc
+
+# Checkpoint ceiling: build turns end at turn.completed/turn.failed events
+# from Codex, so a build that never emits either event would hang until now
+# forever (job stuck "running"). The deadline is a backstop against that
+# hang, NOT a budget for normal work: a full build (code + pack + verify)
+# can legitimately take a long time on a slow machine, so the default is
+# conservative and large. Override per deployment with WWP_BUILD_TIMEOUT_SEC
+# (seconds; <=0 disables). Concept art has its own 720s cap (concept_codex).
+BUILD_TIMEOUT_SEC = 1800
+STDERR_LOG_MAX_BYTES = 256 * 1024
+_SENTINEL = object()
+
+
+def _build_timeout_sec() -> float:
+    raw = os.environ.get("WWP_BUILD_TIMEOUT_SEC", "")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return float(BUILD_TIMEOUT_SEC)
+    return val if val > 0 else 0.0
+
+
+def _kill_process_group(agent) -> None:
+    """Terminate the whole Codex process group (gradle/adb children included).
+
+    Mirrors the server.py kill_process_tree contract: on Windows taskkill
+    /T walks the tree; on POSIX the child was started in its own session
+    (start_new_session=True) so killpg can signal the group. Falls back to
+    server.kill_process_tree/ agent.kill() when group signalling fails.
+    """
+    if os.name == "nt":
+        if not kill_process_tree(agent.pid):
+            try:
+                agent.kill()
+            except OSError:
+                pass
+        return
+    try:
+        os.killpg(os.getpgid(agent.pid), signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        if not kill_process_tree(agent.pid):
+            try:
+                agent.kill()
+            except OSError:
+                pass
+        return
+    try:
+        agent.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(agent.pid), signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                agent.kill()
+            except OSError:
+                pass
+
+
+def _stderr_log_path(ctx: Context, job_key: str) -> Path:
+    # ctx.data/logs/build-{job}.stderr.log — job_key may be empty when the
+    # turn is driven directly in tests; suffix keeps files distinct.
+    from uuid import uuid4
+    tag = job_key or uuid4().hex[:8]
+    return ctx.data / "logs" / f"build-{tag}.stderr.log"
+
+
+def _truncate_file(path: Path, limit: int = STDERR_LOG_MAX_BYTES) -> None:
+    """Size-cap the stderr log after the child exits (head kept).
+
+    Popen needs a real fd for stderr on POSIX, so we cannot wrap a
+    Python-level truncating writer; truncating after exit bounds the
+    on-disk size for the next reader instead."""
+    try:
+        if path.stat().st_size > limit:
+            with path.open("r+b") as fh:
+                fh.truncate(limit)
+    except OSError:
+        pass
+
+
+def _stderr_tail(path: Path, limit: int = 240) -> str:
+    try:
+        text = path.read_text("utf-8", "replace").strip()
+    except OSError:
+        return ""
+    return text[-limit:] if text else ""
 
 
 def _summarize_codex_item(item: dict) -> str:
@@ -100,9 +189,15 @@ def _run_codex_turn(
     msg_id: str,
     update_job,
     phase_label: str = "Codex 正在实施场景与打包…",
+    job_key: str = "",
 ) -> str:
     env = os.environ.copy()
     env.pop("CODEX_THREAD_ID", None)
+    # RESIDUAL RISK (H-03, known, deliberately unchanged by this item):
+    # the signing key path is still injected into the build child's env
+    # while the session runs with --sandbox workspace-write. Removing it
+    # (signing split into a post-build step under human approval) is
+    # explicitly deferred to M3 — behaviour is unchanged here.
     if "WWP_SIGNING_KEY" not in env:
         for base in (ctx.root, projects.HOST):
             key = base / "tools/keys/wwp_signing.json"
@@ -111,26 +206,64 @@ def _run_codex_turn(
                 break
     last_agent_text = ""
     last_push_ts = 0.0
-    with subprocess.Popen(
-        [*command, "exec", "--json", "--sandbox", "workspace-write", *image_args, "-"],
-        cwd=work,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-        encoding="utf-8",
-        errors="replace",
-    ) as agent:
+    errpath = _stderr_log_path(ctx, job_key)
+    errpath.parent.mkdir(parents=True, exist_ok=True)
+    err_fh = errpath.open("wb")
+    try:
+        agent = subprocess.Popen(
+            [*command, "exec", "--json", "--sandbox", "workspace-write", *image_args, "-"],
+            cwd=work,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=err_fh,
+            encoding="utf-8",
+            errors="replace",
+            start_new_session=(os.name != "nt"),
+        )
+    except OSError:
+        err_fh.close()
+        raise
+    try:
         assert agent.stdin is not None and agent.stdout is not None
         ckey = f"{wid}:{thread_id}" if thread_id else f"{wid}:"
         register_proc(ckey, agent.pid)
         try:
             agent.stdin.write(prompt_message)
             agent.stdin.close()
-            reason = ""
-            for line in agent.stdout:
+            timeout_sec = _build_timeout_sec()
+            deadline = (time.monotonic() + timeout_sec) if timeout_sec > 0 else None
+            lines: queue.Queue = queue.Queue()
+
+            def _reader():
                 try:
-                    event = json.loads(line)
+                    for _line in agent.stdout:
+                        lines.put(_line)
+                except (ValueError, OSError):
+                    pass
+                finally:
+                    lines.put(_SENTINEL)
+
+            threading.Thread(target=_reader, daemon=True).start()
+            reason = ""
+            timed_out = False
+            turn_done = False
+            while True:
+                try:
+                    wait = None
+                    if deadline is not None:
+                        wait = deadline - time.monotonic()
+                        if wait <= 0:
+                            timed_out = True
+                            break
+                    item = lines.get(timeout=wait)
+                except queue.Empty:
+                    timed_out = True
+                    break
+                if item is _SENTINEL:
+                    break
+                try:
+                    event = json.loads(item)
                 except ValueError:
                     continue
                 etype = event.get("type", "")
@@ -139,28 +272,46 @@ def _run_codex_turn(
                     update_job(detail=phase_label)
                     chat_threads.push_step(ctx, wid, thread_id, msg_id, f"{phase_label} ({ctid[:8]}…)", codex_tid=ctid)
                 elif etype == "item.completed" and isinstance(event.get("item"), dict):
-                    item = event["item"]
-                    if item.get("type") == "agent_message" and item.get("text"):
-                        last_agent_text = str(item["text"]).strip()
-                    step_note = _summarize_codex_item(item)
+                    sub = event["item"]
+                    if sub.get("type") == "agent_message" and sub.get("text"):
+                        last_agent_text = str(sub["text"]).strip()
+                    step_note = _summarize_codex_item(sub)
                     if step_note and (time.monotonic() - last_push_ts) >= 0.6:
                         chat_threads.push_step(ctx, wid, thread_id, msg_id, step_note)
                         last_push_ts = time.monotonic()
                 elif etype == "turn.completed":
+                    turn_done = True
                     break
                 elif etype == "turn.failed":
                     reason = (event.get("error") or {}).get("message", "")
                     break
+            if timed_out:
+                _kill_process_group(agent)
+                tail = _stderr_tail(errpath)
+                reason = (
+                    f"Codex 构建超时（>{timeout_sec:.0f}s），进程组已终止"
+                    + (f"；stderr 尾行：{tail}" if tail else "；stderr 无输出")
+                )
             try:
                 rc = agent.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 # Child daemons (e.g. gradle/adb) on Windows may inherit stdout handles; terminate cleanly after turn.completed
-                agent.kill()
-                rc = 0 if not reason else 1
+                if timed_out:
+                    _kill_process_group(agent)
+                else:
+                    agent.kill()
+                rc = 0 if (turn_done and not reason) else 1
             if rc or reason:
-                raise RuntimeError(reason[:400] or "AI 编码会话未正常完成，请检查 Codex 登录与网络。")
+                tail = "" if timed_out else _stderr_tail(errpath)
+                msg = reason[:400] or "AI 编码会话未正常完成，请检查 Codex 登录与网络。"
+                if tail:
+                    msg = (msg + f"；stderr 尾行：{tail}")[:450]
+                raise RuntimeError(msg)
         finally:
             unregister_proc(ckey, agent.pid)
+    finally:
+        err_fh.close()
+        _truncate_file(errpath)
     return last_agent_text
 
 
@@ -234,7 +385,7 @@ def run(ctx: Context, wid: str, job_key: str, thread_id: str = "", msg_id: str =
         )
 
         last_agent_text = _run_codex_turn(
-            ctx, wid, work, command, message, images, thread_id, msg_id, update_job, "Codex 正在实施场景与打包…"
+            ctx, wid, work, command, message, images, thread_id, msg_id, update_job, "Codex 正在实施场景与打包…", job_key=job_key
         )
 
         if not asset.is_file() or asset.read_bytes() == initial:
@@ -305,7 +456,7 @@ def run(ctx: Context, wid: str, job_key: str, thread_id: str = "", msg_id: str =
                     + f"{wid}_src/` 源码与打包脚本，显著强化层次与动态表现，同时严守原有美术肌理，重新生成并验签 `samples/{wid}.wwp.webp`。"
                 )
                 second_text = _run_codex_turn(
-                    ctx, wid, work, command, repair_prompt, repair_imgs, thread_id, msg_id, update_job, "Codex 正在根据视觉自审意见二次精修…"
+                    ctx, wid, work, command, repair_prompt, repair_imgs, thread_id, msg_id, update_job, "Codex 正在根据视觉自审意见二次精修…", job_key=job_key
                 )
                 if asset.is_file() and asset.read_bytes() != prev_bytes:
                     info2 = pipeline.inspect_package(asset)

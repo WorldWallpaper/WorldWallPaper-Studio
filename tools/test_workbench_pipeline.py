@@ -612,6 +612,27 @@ class WorkbenchPipelineV2Test(unittest.TestCase):
         rec, _ = pipeline.load_record(self.ctx, "drain2_cat")
         self.assertEqual(rec["pending_queue"], [])
 
+    def test_h01_image_service_response_never_leaks_key_or_base(self):
+        # H-01 regression: build_view/list responses must carry only the
+        # public projection {enabled,reason,model,host,provider} — never the
+        # raw image_config() with "key"/"base" (demo ctx still reads env).
+        fake_key = "sk-fake-h01-probe-key"
+        pipeline.create_from_idea(self.ctx, "泄漏探针猫", "leak_probe_cat")
+        with patch.dict("os.environ", {
+            "WWP_IMAGE_API_KEY": fake_key,
+            "WWP_IMAGE_BASE_URL": "https://images.example.test/v1",
+            "WWP_IMAGE_MODEL": "gpt-image-2",
+        }):
+            for resp in (
+                pipeline.get(self.ctx, "list", {}),
+                pipeline.build_view(self.ctx, "leak_probe_cat"),
+            ):
+                svc = resp["image_service"]
+                self.assertEqual(set(svc), {"enabled", "reason", "model", "host", "provider"})
+                self.assertNotIn("key", svc)
+                self.assertNotIn("base", svc)
+                self.assertNotIn(fake_key, json.dumps(resp))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -11,6 +12,8 @@ from uuid import uuid4
 from . import projects
 from . import schema, skills, trends
 from .server import atomic_write, record_lock
+
+log = logging.getLogger(__name__)
 
 EVOLUTION_SKILL_NAME = "worldwallpaper-evolution"
 
@@ -151,16 +154,32 @@ def load_journal(ctx) -> dict:
     try:
         data = json.loads(path.read_text("utf-8"))
         if not isinstance(data.get("rules"), list):
-            data["rules"] = copy.deepcopy(SEED_RULES)
+            # H-13 (3): a corrupt rules field must NOT silently become
+            # seeds that a later save overwrites the real journal with.
+            # Fall back to in-memory seeds marked _seed_only; save_journal
+            # refuses to persist those (see below).
+            log.warning("evolution.journal corrupt rules field path=%s; serving in-memory seeds", path)
+            return {"schema_version": 1, "updated_at": schema.now_iso(), "rules": copy.deepcopy(SEED_RULES), "events": [], "_seed_only": True}
         if not isinstance(data.get("events"), list):
             data["events"] = []
         return data
-    except (OSError, ValueError):
-        return {"schema_version": 1, "updated_at": schema.now_iso(), "rules": copy.deepcopy(SEED_RULES), "events": []}
+    except (OSError, ValueError) as exc:
+        # H-13 (3): read/parse failure -> in-memory seeds only, marked so
+        # no later save can overwrite the on-disk journal with seeds.
+        log.warning("evolution.journal unreadable path=%s error=%s; serving in-memory seeds", path, exc)
+        return {"schema_version": 1, "updated_at": schema.now_iso(), "rules": copy.deepcopy(SEED_RULES), "events": [], "_seed_only": True}
 
 
 def save_journal(ctx, data: dict) -> dict:
     path = journal_path(ctx)
+    if data.get("_seed_only"):
+        # H-13 (3): seeds served after a failed load are memory-only.
+        # Refuse to persist them — overwriting the on-disk journal with
+        # seeds would silently destroy the real rules. Persistence of a
+        # recovered journal requires an explicit confirmed path later.
+        log.warning("evolution.journal save refused: _seed_only payload (path=%s); on-disk journal untouched", path)
+        return data
+    data = {k: v for k, v in data.items() if k != "_seed_only"}
     data["updated_at"] = schema.now_iso()
     with record_lock(path):
         atomic_write(path, json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8"))
