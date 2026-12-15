@@ -21,6 +21,8 @@ import os
 import socket
 import subprocess
 import tempfile
+import threading
+from contextlib import contextmanager
 import time
 import urllib.request
 import uuid as _uuid_lib
@@ -161,9 +163,9 @@ _SIDECAR_PROC: subprocess.Popen | None = None
 
 
 def _find_node() -> str | None:
-    """Resolve a Linux node binary for the sidecar.
+    """Resolve a native Node binary for Windows or Linux/WSL.
 
-    Order: explicit ``WWP_NODE_BIN``, then ``node`` on PATH (any ``.exe`` hit
+    Order: explicit ``WWP_NODE_BIN``, then native Node on PATH (on Linux, any ``.exe`` hit
     is skipped — a WSL user's PATH may resolve ``node`` to the Windows
     ``node.exe``, which cannot run the Linux sidecar entry), then
     well-known install locations and fixed paths.
@@ -173,6 +175,8 @@ def _find_node() -> str | None:
     explicit = os.environ.get("WWP_NODE_BIN", "")
     if explicit:
         return explicit
+    if os.name == "nt":
+        return shutil.which("node.exe")
     fixed = [
         shutil.which("node"),
         "/tmp/node-v22.21.1-linux-x64/bin/node",
@@ -341,7 +345,47 @@ def _terminate_proc(proc) -> None:
             pass
 
 
+_lifecycle = threading.RLock()
+_active_turns: dict[str, int] = {}
+
+
+@contextmanager
+def active_turn(ctx):
+    key = _data_key(ctx)
+    with _lifecycle:
+        _active_turns[key] = _active_turns.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _lifecycle:
+            _active_turns[key] -= 1
+            if not _active_turns[key]:
+                del _active_turns[key]
+
+
+@contextmanager
+def reconfigure(ctx):
+    """Hold through atomic profile replacement, never interrupt a live turn."""
+    global _SIDECAR_PROC
+    with _lifecycle:
+        key = _data_key(ctx)
+        if _active_turns.get(key):
+            from .server import Conflict
+            raise Conflict("对话正在生成，请等回复完成后再保存。")
+        proc = _SIDECAR_PROCS.pop(key, None)
+        if proc is not None:
+            _terminate_proc(proc)
+            if proc is _SIDECAR_PROC:
+                _SIDECAR_PROC = None
+        yield
+
+
 def _ensure_sidecar(ctx) -> bool:
+    with _lifecycle:
+        return _ensure_sidecar_locked(ctx)
+
+
+def _ensure_sidecar_locked(ctx) -> bool:
     global _SIDECAR_PROC, _SIDECAR_LAST_ERROR
     token = _gateway_token(ctx)
     key = _data_key(ctx)
@@ -413,9 +457,11 @@ def _ensure_sidecar(ctx) -> bool:
         return False
     node = _find_node()
     if not node:
-        _SIDECAR_LAST_ERROR = "找不到可用的 Linux node（已跳过 PATH 中的 Windows node.exe，如有请安装 Node ≥22.19 或设置 WWP_NODE_BIN）"
+        _SIDECAR_LAST_ERROR = "请安装 Node ≥22.19 或设置 WWP_NODE_BIN"
         return False
     env = dict(os.environ)
+    from .ai_settings import chat_env
+    chat_env(ctx, env)
     env["WWP_AGENT_SIDECAR_PORT"] = str(spawn_port)
     env["WWP_AGENT_INSTANCE_ID"] = _instance_id(ctx, token)
     env["WWP_STUDIO_BASE_URL"] = f"http://127.0.0.1:{_studio_port(ctx)}"
@@ -925,6 +971,11 @@ def get(ctx, route, query):
 
 
 def post(ctx, route: str, data: dict):
+    with active_turn(ctx):
+        return _post(ctx, route, data)
+
+
+def _post(ctx, route: str, data: dict):
     if route != "prompt":
         return {"ok": False, "error": f"unknown gateway route {route}"}
     cid = schema.clean_str(data.get("conversation_id", ""), 120)
@@ -982,7 +1033,7 @@ def post(ctx, route: str, data: dict):
         rolled = _remove_last_user_turn(ctx, cid, content) or saved
         return {
             "ok": False,
-            "error": f"智能体服务未就绪（Pi sidecar 不可达）：{detail}。可用 agent_gateway/health 查看诊断信息。",
+            "error": f"对话服务未就绪，请打开「AI 设置」检查对话模型。{detail}",
             "conversation": rolled,
         }
 

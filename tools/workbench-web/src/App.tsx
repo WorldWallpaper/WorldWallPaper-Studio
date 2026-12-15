@@ -1,6 +1,7 @@
 import React, { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Flame, Layers, MessagesSquare, Moon, PackageCheck, PanelLeftClose, PanelLeftOpen, RefreshCw, Sun } from "lucide-react";
+import { AISettings } from "@/components/AISettings";
+import { Settings2, ArrowUpRight, Flame, Layers, MessagesSquare, Moon, PackageCheck, PanelLeftClose, PanelLeftOpen, RefreshCw, Sun } from "lucide-react";
 import { buildHash, parseHash, type SectionKey } from "@/lib/router";
 import { useSessionQuery } from "@/lib/query";
 import { useUiStore } from "@/lib/stores/ui";
@@ -22,6 +23,8 @@ const SECTION_LABELS: Record<SectionKey, string> = {
 
 export function App() {
   const queryClient = useQueryClient();
+  const [showAI, setShowAI] = React.useState(false);
+
   const dark = useUiStore((st) => st.dark);
   const toastMsg = useUiStore((st) => st.toastMsg);
   const setDark = useUiStore((st) => st.setDark);
@@ -126,6 +129,9 @@ export function App() {
             <div className="text-[11px] text-muted-foreground">AI 创作工作台</div>
           </div>
           ) : null}
+          <Button type="button" size="sm" variant="ghost" className="ml-auto md:hidden" onClick={() => setShowAI(true)}>
+            <Settings2 className="size-4" /> AI 设置
+          </Button>
         </div>
         <nav className="flex md:flex-col gap-1 p-3 overflow-x-auto" aria-label="工作台导航">
           {navItems.map((item) => {
@@ -153,6 +159,10 @@ export function App() {
           })}
         </nav>
         <div className="hidden md:flex mt-auto flex-col gap-2 p-3 border-t border-sidebar-border">
+          <Button type="button" variant="ghost" size="sm" aria-label="AI 设置" title="AI 设置"
+            onClick={() => setShowAI(true)} className={cn("w-full gap-2", effectiveCollapsed ? "px-0" : "justify-start px-2")}>
+            <Settings2 className="size-4" />{!effectiveCollapsed && "AI 设置"}
+          </Button>
           <div className={cn("flex items-center px-2 py-1 text-xs text-muted-foreground", effectiveCollapsed ? "flex-col gap-2" : "justify-between")}>
             <span className="inline-flex items-center gap-1.5" title={demo ? "隔离演示项目" : "本地项目"}>
               <span className="h-2 w-2 rounded-full bg-emerald-500" />
@@ -236,6 +246,7 @@ export function App() {
         </main>
       </div>
 
+      {showAI && <AISettings close={() => setShowAI(false)} />}
       {toastMsg ? (
         <div
           role="status"

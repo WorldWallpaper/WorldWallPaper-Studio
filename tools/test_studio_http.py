@@ -30,6 +30,32 @@ class StudioHttpTest(unittest.TestCase):
         with urlopen(req) as res:
             return json.load(res)
 
+    def test_ai_settings_require_browser_and_session(self):
+        from unittest.mock import patch
+        headers = {"Origin": self.url, "X-Studio-Request": "1"}
+        api = self.url + "/studio-api/ai_settings/"
+        with self.assertRaises(HTTPError) as denied:
+            urlopen(api + "view")
+        self.assertEqual(denied.exception.code, 403)
+        body = {"slot": "chat", "provider": "custom", "revision": "", "model": "test",
+                "base": "https://example.invalid/v1", "key": "dummy-secret"}
+        with patch.object(Path, "home", return_value=self.data):
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(api + "save", data=json.dumps(body).encode(), headers=headers))
+            self.assertEqual(denied.exception.code, 403)
+            body["_studio_token"] = self.server.studio.request_token
+            with self.assertRaises(HTTPError) as denied:
+                urlopen(Request(api + "save", data=json.dumps(body).encode(),
+                                headers={**headers, "Origin": "https://foreign.invalid"}))
+            self.assertEqual(denied.exception.code, 403)
+            with urlopen(Request(api + "save", data=json.dumps(body).encode(), headers=headers)) as res:
+                self.assertEqual(res.headers.get("Cache-Control"), "no-store")
+                self.assertNotIn(b"dummy-secret", res.read())
+            with urlopen(Request(api + "view", headers=headers)) as res:
+                view = json.load(res)
+                self.assertTrue(view["chat"]["has_key"])
+                self.assertNotIn("dummy-secret", json.dumps(view))
+
     def test_edit_conflict_does_not_overwrite_external_skill(self):
         first = '---\nname: test-art\ndescription: test\n---\n\nFirst.'
         row = self.save(first)

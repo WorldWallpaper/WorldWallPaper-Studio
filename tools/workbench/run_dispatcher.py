@@ -299,6 +299,12 @@ class RunDispatcher:
         """Default executor: replay the accepted turn through the legacy
         synchronous gateway prompt (compat path §4 item 6), carrying the
         attempt credential as trusted metadata — never in model text."""
+        with agent_gateway.active_turn(ctx):
+            if not agent_gateway._ensure_sidecar(ctx):
+                raise RuntimeError("对话服务未就绪，请检查 AI 设置。")
+            return self._send_to_sidecar(ctx, run, attempt, credential)
+
+    def _send_to_sidecar(self, ctx, run, attempt, credential):
         message = run.get("message") or ""
         payload = {
             "conversation_id": run["conversation_id"],
