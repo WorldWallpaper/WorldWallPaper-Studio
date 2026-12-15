@@ -324,8 +324,23 @@ function httpError(body: any, status: number, fallback: string): Error {
 
 const AUTH_403_MESSAGE = "无法确认提交来自当前工作台";
 
-export async function studioGet<T = any>(endpoint: string, opts?: { signal?: AbortSignal }): Promise<T> {
-  const resp = await fetch(`/studio-api/${endpoint}`, { cache: "no-store", mode: "same-origin", signal: opts?.signal });
+export async function studioGet<T = any>(
+  endpoint: string,
+  opts?: { signal?: AbortSignal; trusted?: boolean },
+): Promise<T> {
+  // FINAL §3-D4: `trusted` opts a GET into the POST-identical trusted
+  // header combination (X-Studio-Request: 1; same-origin fetch already
+  // carries Origin/Sec-Fetch-Site). Default (absent/false) keeps the
+  // legacy read-only shape for existing conversation/work getters.
+  // Token is never put in the URL.
+  const headers: Record<string, string> = {};
+  if (opts?.trusted) headers["X-Studio-Request"] = "1";
+  const resp = await fetch(`/studio-api/${endpoint}`, {
+    cache: "no-store",
+    mode: "same-origin",
+    signal: opts?.signal,
+    ...(opts?.trusted ? { headers } : {}),
+  });
   const body = await readJsonBody(resp);
   if (!resp.ok) throw httpError(body, resp.status, `请求异常 (${resp.status})`);
   return body as T;

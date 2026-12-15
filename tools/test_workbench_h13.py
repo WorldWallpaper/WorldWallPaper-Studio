@@ -97,9 +97,15 @@ class AtomicWriteHygieneTest(unittest.TestCase):
     def test_pid_file_write_uses_atomic_write(self):
         # Source pin: the sidecar PID write must go through atomic_write,
         # never a direct write_text (torn-read window).
+        # M1.5: the per-instance pidfile path is a local (``pid_file``), so
+        # the pin accepts either spelling but still forbids direct writes.
         src = (Path(__file__).resolve().parent / "workbench" / "agent_gateway.py").read_text("utf-8")
-        self.assertIn("atomic_write(_SIDECAR_PID_FILE", src)
+        self.assertTrue(
+            "atomic_write(pid_file" in src or "atomic_write(_SIDECAR_PID_FILE" in src,
+            "pid write must go through atomic_write",
+        )
         self.assertNotIn("_SIDECAR_PID_FILE.write_text", src)
+        self.assertNotIn("pid_file.write_text", src)
 
 
 class JournalSeedGuardTest(unittest.TestCase):

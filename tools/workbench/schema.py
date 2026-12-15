@@ -463,6 +463,12 @@ def normalize_record(raw: dict) -> dict:
             "at": clean_str(j.get("at", ""), 64),
             **({k: clean_str(j[k], 2000) for k in ("role", "worktree", "thread_id", "sha", "note") if j.get(k)}),
             **({"pid": int(j["pid"])} if str(j.get("pid", "")).isdigit() and int(j["pid"]) > 0 else {}),
+            # FINAL §4.9 double whitelist (M2): the lightweight in-record
+            # operation receipt stays registered here so a save/load
+            # round-trip never silently drops operation_id/receipt.
+            # operations is deliberately NOT promoted to a table (M2 slice).
+            **({"operation_id": clean_str(j.get("operation_id", ""), 120)} if j.get("operation_id") else {}),
+            **({"receipt": j["receipt"]} if isinstance(j.get("receipt"), dict) else {}),
         }
 
     raw_deliv = raw.get("delivery") if isinstance(raw.get("delivery"), dict) else {}

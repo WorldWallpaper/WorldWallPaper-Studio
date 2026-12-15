@@ -1013,6 +1013,25 @@ def post(ctx, route: str, data: dict):
     if not fn:
         return _fail("TOOL_UNAVAILABLE", f"未知工具 {name}。", hint="可用工具见 GET /studio-api/agent-tools/health")
     params = data.get("params") if isinstance(data.get("params"), dict) else data
+    # §4.4 credential channel: body-level attempt fields arrive ONLY via
+    # the authenticated sidecar channel (tools.ts callPythonTool). Strip
+    # same-named keys from model params first (forgery defence), then
+    # verify write tools against the live attempt. Read-only tools pass
+    # without credentials; UI-direct calls (no attempt fields) keep the
+    # legacy server-token path above them and are untouched.
+    attempt_run_id = schema.clean_str(data.get("_run_id", ""), 120)
+    attempt_id = schema.clean_str(data.get("_attempt_id", ""), 120)
+    attempt_token = schema.clean_str(data.get("_attempt_token", ""), 200)
+    for _forged in ("_run_id", "_attempt_id", "_attempt_token", "_tool_call_id"):
+        if isinstance(params, dict):
+            params.pop(_forged, None)
+    if attempt_run_id or attempt_id:
+        from . import run_dispatcher, run_store
+        store = run_store.store_for(ctx)
+        if not run_dispatcher.verify_attempt(
+                store, attempt_id=attempt_id, credential=attempt_token, tool_name=name):
+            return _fail("VERSION_CONFLICT",
+                         "attempt 凭据已过期或工具不在该 run 允许集内，写操作拒绝执行。")
     conversation_id = schema.clean_str(data.get("conversation_id", ""), 120)
     try:
         return fn(ctx, params, conversation_id)

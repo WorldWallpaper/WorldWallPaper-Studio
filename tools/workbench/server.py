@@ -19,7 +19,15 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 WEB = Path(__file__).resolve().parent
-MODULES = {'skills', 'trends', 'pipeline', 'evolution', 'agent_tools', 'agent_gateway'}
+MODULES = {'skills', 'trends', 'pipeline', 'evolution', 'agent_tools', 'agent_gateway', 'run_store', 'scheduler_lock', 'run_dispatcher'}
+# FINAL §4.15 stable error-code table — the ONLY codes server.handle may
+# serialise into error bodies. Declaring a code anywhere else (or a stray
+# `code` attribute on an unrelated exception) must never reach the wire.
+_WIRE_ERROR_CODES = frozenset({
+    'VALIDATION_FAILED', 'VERSION_CONFLICT', 'STAGE_NOT_ALLOWED',
+    'NEEDS_APPROVAL', 'JOB_RUNNING', 'REFERENCE_READONLY',
+    'WALLPAPER_NOT_FOUND', 'TOOL_UNAVAILABLE',
+})
 IMAGE_TYPES = {'.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.png': 'image/png', '.gif': 'image/gif'}
 MAX_REQUEST = 24 * 1024 * 1024
 
@@ -96,7 +104,7 @@ def _load_module(module_name: str):
     # schema hot-reloaded (version split). 'pipeline' is always revalidated.
     # H-16: the mtime reload above runs only when _dev_reload_enabled();
     # production imports are resolved once and cached by the interpreter.
-    deps = ('schema', 'chat_threads', 'delivery_checks', 'evolution', 'pipeline', 'projects', module_name)
+    deps = ('schema', 'chat_threads', 'delivery_checks', 'evolution', 'pipeline', 'projects', 'run_store', 'scheduler_lock', 'run_dispatcher', module_name)
     for dep in dict.fromkeys(deps):
         py_file = WEB / f'{dep}.py'
         if not py_file.is_file():
@@ -291,6 +299,9 @@ def handle(handler, ctx, method):
                 module = 'agent_tools'
             elif module == 'agent-gateway':
                 module = 'agent_gateway'
+            elif module == 'run-store':
+                # M2 acceptance surface: URL uses run-store, module run_store.
+                module = 'run_store'
             if module == 'session' and method == 'GET':
                 result = {'demo': ctx.demo, 'request_token': ctx.request_token}
             else:
@@ -318,6 +329,27 @@ def handle(handler, ctx, method):
                         raise PermissionError('无法确认提交来自当前工作台，请刷新本机工作台后重试。')
                     result = service.post(ctx, route, data)
                 else:
+                    # FINAL §3-D4 (M2 GET auth): new run-ledger GET routes
+                    # (run/lookup/activity/events) require the same trusted
+                    # header combination as POST — X-Studio-Request: 1 plus
+                    # qualified Origin/Sec-Fetch-Site — and never a token in
+                    # the URL. Legacy GET routes (conversation/work lists)
+                    # stay ungated this slice; tightening them is a separate
+                    # Phase B security item. This is the GET contract-freeze
+                    # surface only (trusted headers + lookup triple key);
+                    # cookie-isation / three-token separation (H-02) is NOT
+                    # done here.
+                    if module == 'run_store':
+                        _req_origin = handler.headers.get('Origin')
+                        _site = handler.headers.get('Sec-Fetch-Site')
+                        _trusted = (
+                            handler.headers.get('X-Studio-Request') == '1'
+                            and _req_origin in (None, 'null', origin)
+                            and _site not in ('cross-site', 'same-site')
+                            and (_req_origin == origin or _site == 'same-origin')
+                        )
+                        if not _trusted:
+                            raise PermissionError('无法确认请求来自当前工作台，请刷新本机工作台后重试。')
                     query = {k: v[-1] for k, v in parse_qs(parts.query).items()}
                     result = service.get(ctx, route, query)
             if isinstance(result, tuple):
@@ -327,7 +359,21 @@ def handle(handler, ctx, method):
                 else:
                     handler.send_bytes(payload, mime, policy="sandbox; default-src 'none'; img-src data: 'self'; style-src 'unsafe-inline'")
             else:
-                handler.send_bytes(json.dumps(result, ensure_ascii=False).encode(), 'application/json; charset=utf-8')
+                # Frozen acceptance contract (FINAL §4): a service may mark
+                # its success envelope with `_http_status` (e.g. run-store
+                # accept -> 202). The marker is transport-only: popped
+                # before serialisation so it never persists in bodies.
+                http_status = 200
+                if isinstance(result, dict):
+                    marker = result.pop("_http_status", None)
+                    if isinstance(marker, int) and 100 <= marker <= 599:
+                        http_status = marker
+                handler.send_response(http_status)
+                body = json.dumps(result, ensure_ascii=False).encode()
+                handler.send_header('Content-Type', 'application/json; charset=utf-8')
+                handler.send_header('Content-Length', str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
         elif method != 'GET':
             raise FileNotFoundError
         elif path.startswith('/studio-media/'):
@@ -359,7 +405,17 @@ def handle(handler, ctx, method):
                 else 500
             )
         handler.send_response(code)
-        body = json.dumps({'error': str(exc) or '记录不存在。'}, ensure_ascii=False).encode()
+        # §4.15: only codes from the frozen stable table may reach the
+        # wire ({error, code}); anything else (absent, or a stray `code`
+        # attribute a future exception class might accidentally carry)
+        # keeps the legacy {error}-only shape. Discipline: declare codes
+        # explicitly on the exception class/construction; never invent
+        # new codes outside the §4.15 table.
+        err_body = {'error': str(exc) or '记录不存在。'}
+        err_code = getattr(exc, 'code', None)
+        if err_code in _WIRE_ERROR_CODES:
+            err_body['code'] = err_code
+        body = json.dumps(err_body, ensure_ascii=False).encode()
         handler.send_header('Content-Type', 'application/json; charset=utf-8')
         handler.send_header('Content-Length', str(len(body)))
         handler.end_headers()

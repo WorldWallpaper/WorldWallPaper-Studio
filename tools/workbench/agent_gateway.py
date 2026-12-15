@@ -15,9 +15,12 @@ silently routes to the legacy classifier/chat path.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import socket
 import subprocess
+import tempfile
 import time
 import urllib.request
 import uuid as _uuid_lib
@@ -26,44 +29,135 @@ from pathlib import Path
 from . import agent_tools, pipeline, schema
 from .server import atomic_write
 
-_SIDECAR_PROC: subprocess.Popen | None = None
+# M1.5 process isolation (FINAL §3-D9 / §6): every studio instance (one
+# ctx.data directory) namespaces its sidecar by that directory's path hash —
+# pidfile/log names, the listen port, and the health-handshake instance_id.
+# Two demo instances on different --demo-dir values therefore run sidecars in
+# parallel without ever replacing each other, while an explicit
+# WWP_AGENT_SIDECAR_PORT still pins the legacy shared-port behaviour.
+_SIDECAR_PROCS: dict[str, subprocess.Popen] = {}
+_SIDECAR_PORTS: dict[str, int] = {}
+# Directory-sidecar state keyed by the resolved data-dir string. Kept as a
+# plain dict of plain values so tests can point a simulated second instance
+# at another key without touching process globals.
+_SIDECAR_LAST_ERROR: str = ""
 
 
-def _sidecar_port() -> int:
-    # D-L2: resolve lazily (not at import) so a malformed env var produces a
-    # clear error on use instead of breaking module import entirely.
-    raw = os.environ.get("WWP_AGENT_SIDECAR_PORT", "4319")
+def _data_key(ctx) -> str:
+    """Namespace key for one studio instance: its data directory, resolved.
+
+    Resolution keeps symlinked/relative spellings of the same directory on
+    one key; the fallback keeps keying stable even if the directory does
+    not exist yet (demo dirs are created lazily by the store)."""
+    raw = getattr(ctx, "data", None)
+    if raw is None or str(raw) == "":
+        return ""
+    try:
+        return str(Path(raw).resolve())
+    except Exception:
+        return str(raw)
+
+
+def _ns_hash(ctx) -> str:
+    return hashlib.sha256(_data_key(ctx).encode("utf-8")).hexdigest()[:12]
+
+
+def _instance_id(ctx, token: str = "") -> str:
+    """Handshake identity of this instance's sidecar (FINAL §3-D9):
+    data-directory hash + token tail. The tail keeps the existing
+    token-rotation orphan signal inside the same value; a sidecar that
+    reports a different id belongs to another instance/port generation
+    and is treated as an orphan."""
+    tail = token[-6:] if token else ""
+    return f"{_ns_hash(ctx)}-{tail}" if tail else _ns_hash(ctx)
+
+
+def _parse_port_env(raw) -> int | None:
     try:
         port = int(raw)
-    except ValueError:
+    except (TypeError, ValueError):
         raise ValueError(f"环境变量 WWP_AGENT_SIDECAR_PORT 非法（应为端口号）：{raw!r}")
     if not (1 <= port <= 65535):
         raise ValueError(f"环境变量 WWP_AGENT_SIDECAR_PORT 超出端口范围：{port}")
     return port
 
 
-def _sidecar_url() -> str:
-    return f"http://127.0.0.1:{_sidecar_port()}"
+def _sidecar_port(ctx=None) -> int:
+    """Listen port for this instance's sidecar.
+
+    Explicit env wins (legacy/tests that pre-allocate a free port). Without
+    it, derive a stable port from the instance's studio port when known
+    (8765 -> 4319 keeps the historical real-studio default), else hash the
+    data directory into the ephemeral band and remember the choice.
+    """
+    raw = os.environ.get("WWP_AGENT_SIDECAR_PORT", "")
+    if raw:
+        return _parse_port_env(raw)
+    if ctx is None:
+        return 4319
+    key = _data_key(ctx)
+    if key in _SIDECAR_PORTS:
+        return _SIDECAR_PORTS[key]
+    studio_port = 0
+    try:
+        studio_port = int(getattr(ctx, "port", 0) or 0)
+    except Exception:
+        studio_port = 0
+    if studio_port and studio_port != 8765:
+        port = 20000 + (abs(studio_port) % 20000)
+    elif studio_port == 8765:
+        port = 4319
+    else:
+        digest = int(hashlib.sha256(key.encode("utf-8")).hexdigest()[:8], 16)
+        port = 20000 + (digest % 20000)
+    _SIDECAR_PORTS[key] = port
+    return port
 
 
-def _sidecar_pid_file() -> Path:
-    return Path("/tmp") / f"wwp-agent-sidecar-{_sidecar_port()}.pid"
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
 
 
-def _sidecar_log_file() -> Path:
-    return Path("/tmp") / f"wwp-agent-sidecar-{_sidecar_port()}.log"
+def _sidecar_url(ctx=None) -> str:
+    return f"http://127.0.0.1:{_sidecar_port(ctx)}"
 
 
-# Back-compat aliases (tests/entrypoints may read them); values resolved lazily
-# via helpers above — keep module import side-effect free (D-L2).
+def _pid_file_for_key(key: str) -> Path:
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()[:12]
+    return Path(tempfile.gettempdir()) / f"wwp-agent-sidecar-{digest}.pid"
+
+
+def _sidecar_pid_file(ctx=None) -> Path:
+    return _pid_file_for_key(_data_key(ctx))
+
+
+def _sidecar_log_file(ctx=None) -> Path:
+    return Path(tempfile.gettempdir()) / f"wwp-agent-sidecar-{_ns_hash(ctx)}.log"
+
+
+def _legacy_pid_file() -> Path:
+    return Path(tempfile.gettempdir()) / f"wwp-agent-sidecar-{_sidecar_port(None)}.pid"
+
+
+def _legacy_log_file() -> Path:
+    return Path(tempfile.gettempdir()) / f"wwp-agent-sidecar-{_sidecar_port(None)}.log"
+
+
+# Back-compat aliases (tests/entrypoints may read them). The primary aliases
+# now name the *legacy shared* files (pre-M1.5 port-only namespace) so old
+# callers keep working; per-instance files come from _sidecar_pid_file(ctx).
+# Values resolved lazily via helpers above — import stays side-effect free.
 try:
-    _SIDECAR_PORT = _sidecar_port()
+    _SIDECAR_PORT = _sidecar_port(None)
 except Exception:
     _SIDECAR_PORT = 4319
 _SIDECAR_URL = f"http://127.0.0.1:{_SIDECAR_PORT}"
-_SIDECAR_PID_FILE = Path("/tmp") / f"wwp-agent-sidecar-{_SIDECAR_PORT}.pid"
-_SIDECAR_LOG_FILE = Path("/tmp") / f"wwp-agent-sidecar-{_SIDECAR_PORT}.log"
-_SIDECAR_LAST_ERROR: str = ""
+_SIDECAR_PID_FILE = _legacy_pid_file()
+_SIDECAR_LOG_FILE = _legacy_log_file()
+# Legacy single-process handle alias; the live registry is _SIDECAR_PROCS.
+_SIDECAR_PROC: subprocess.Popen | None = None
 
 
 def _find_node() -> str | None:
@@ -104,9 +198,9 @@ def _find_node() -> str | None:
     return None
 
 
-def _sidecar_health() -> dict | None:
+def _sidecar_health(ctx=None) -> dict | None:
     try:
-        with urllib.request.urlopen(f"{_sidecar_url()}/agent/health", timeout=2) as r:
+        with urllib.request.urlopen(f"{_sidecar_url(ctx)}/agent/health", timeout=2) as r:
             data = json.loads(r.read())
             return data if isinstance(data, dict) else None
     except Exception:
@@ -121,6 +215,26 @@ def _token_matches(hint: str | None, token: str) -> bool:
     if not token or not hint:
         return True
     return hint == token[-6:]
+
+
+def _instance_matches(health: dict | None, ctx, token: str) -> bool:
+    """M1.5 handshake (FINAL §3-D9): a present instance_id must equal this
+    instance's id (data-dir hash + token tail). A *missing* instance_id
+    (older sidecar build) falls back to the token-hint check so legacy
+    sidecars stay compatible instead of restart-looping; a present-but-
+    different id is a foreign/orphan sidecar sharing the port.
+    """
+    if health is None:
+        return False
+    if health.get("pi_version") is None and health.get("instance_id") is None and health.get("token_hint") is None:
+        # No handshake evidence at all (e.g. an empty health body): mirror
+        # _token_matches' permissive missing-hint rule — without any
+        # present-but-mismatching signal there is nothing to convict.
+        return True
+    reported = health.get("instance_id")
+    if reported is None or reported == "":
+        return _token_matches(health.get("token_hint"), token)
+    return str(reported) == _instance_id(ctx, token)
 
 
 def _pid_looks_like_sidecar(pid: int) -> bool:
@@ -139,7 +253,7 @@ def _pid_looks_like_sidecar(pid: int) -> bool:
     return "agent-sidecar" in joined and ("dist/index.js" in joined or "src/index.ts" in joined)
 
 
-def _kill_pidfile_sidecar() -> bool:
+def _kill_pidfile_sidecar(ctx=None, pid_file: Path | None = None) -> bool:
     """Terminate a previous run's sidecar recorded in the pidfile.
 
     ``studio.sh stop`` only kills the Python server; the sidecar it spawned
@@ -147,9 +261,13 @@ def _kill_pidfile_sidecar() -> bool:
     Returns True when a recorded pid was actually signalled.
     H6: signal only when cmdline verifies the pid is our sidecar; otherwise
     just remove the stale pidfile (orphan cleanup semantics preserved).
+    M1.5: ``ctx`` selects this instance's hashed pidfile; without it the
+    legacy shared pidfile is used (back-compat, and the one studio.sh
+    still cleans for the shared-port real instance).
     """
+    target = pid_file if pid_file is not None else (_sidecar_pid_file(ctx) if ctx is not None else _SIDECAR_PID_FILE)
     try:
-        raw = _SIDECAR_PID_FILE.read_text()
+        raw = target.read_text()
         pid = int(raw.strip())
     except (OSError, ValueError):
         return False
@@ -157,7 +275,7 @@ def _kill_pidfile_sidecar() -> bool:
         return False
     if not _pid_looks_like_sidecar(pid):
         try:
-            _SIDECAR_PID_FILE.unlink()
+            target.unlink()
         except OSError:
             pass
         return False
@@ -178,12 +296,12 @@ def _kill_pidfile_sidecar() -> bool:
             except OSError:
                 pass
     try:
-        _SIDECAR_PID_FILE.unlink()
+        target.unlink()
     except OSError:
         pass
     # Give the port a moment to free up before a respawn binds it.
     for _ in range(10):
-        if _sidecar_health() is None:
+        if _sidecar_health(ctx) is None:
             break
         time.sleep(0.2)
     return True
@@ -206,16 +324,39 @@ def _studio_port(ctx) -> int:
         return 8765
 
 
+def _port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+def _terminate_proc(proc) -> None:
+    try:
+        proc.terminate()
+        proc.wait(timeout=3)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
 def _ensure_sidecar(ctx) -> bool:
     global _SIDECAR_PROC, _SIDECAR_LAST_ERROR
     token = _gateway_token(ctx)
-    health = _sidecar_health()
+    key = _data_key(ctx)
+    pid_file = _sidecar_pid_file(ctx)
+    log_file = _sidecar_log_file(ctx)
+    explicit_port = bool(os.environ.get("WWP_AGENT_SIDECAR_PORT", ""))
+    health = _sidecar_health(ctx)
     # The health endpoint answering at all proves the process is alive;
     # its `ok` flag only means the *model* is ready (credentials/catalog).
     # Model-not-ready must NOT trigger a kill+respawn loop — surface the
     # sidecar's own reason instead.
+    endpoint_owned = False
     if health is not None and "pi_version" in health:
-        if _token_matches(health.get("token_hint"), token):
+        if _instance_matches(health, ctx, token) and _token_matches(health.get("token_hint"), token):
+            endpoint_owned = True
             if health.get("ok"):
                 _SIDECAR_LAST_ERROR = ""
                 return True
@@ -224,20 +365,47 @@ def _ensure_sidecar(ctx) -> bool:
                 f"{health.get('error') or '请检查模型凭据配置'}"
             )
             return False
-        # Present-but-mismatching hint: genuinely stale orphan (previous
-        # studio run, rotated request token) — fall through to respawn.
-    # Dead or stale: stop anything we spawned, clean up a recorded orphan.
-    if _SIDECAR_PROC is not None:
-        try:
-            _SIDECAR_PROC.terminate()
-            _SIDECAR_PROC.wait(timeout=3)
-        except Exception:
-            try:
-                _SIDECAR_PROC.kill()
-            except Exception:
-                pass
-        _SIDECAR_PROC = None
-    _kill_pidfile_sidecar()
+        # Present-but-mismatching instance_id/token_hint: a foreign or stale
+        # orphan is squatting on this instance's port — fall through to
+        # respawn (kill via this instance's pidfile only, never a peer's).
+    # Choose the port to spawn on. A derived port already held by a foreign
+    # listener probes to a free ephemeral port instead of fighting over it;
+    # an explicitly pinned port keeps the legacy replace-orphan behaviour.
+    if explicit_port:
+        spawn_port = _sidecar_port(ctx)
+    else:
+        derived = _SIDECAR_PORTS.get(key) or _sidecar_port(ctx)
+        if endpoint_owned or not _port_in_use(derived):
+            spawn_port = derived
+        else:
+            spawn_port = _free_port()
+            _SIDECAR_PORTS[key] = spawn_port
+    # Dead or stale: stop only what THIS instance spawned, then clean this
+    # instance's recorded orphan (a peer instance's sidecar is never a
+    # target — its pidfile/port differ by construction).
+    proc = _SIDECAR_PROCS.pop(key, None)
+    if proc is not None:
+        _terminate_proc(proc)
+        if _SIDECAR_PROC is proc:
+            _SIDECAR_PROC = None
+    _kill_pidfile_sidecar(ctx)
+    if explicit_port and not endpoint_owned:
+        # Legacy shared-port mode: the squatter was spawned by *another*
+        # ctx in this same process (its pidfile is namespaced to that
+        # data dir, so the kill above correctly left it alone). Reclaiming
+        # the pinned port requires terminating that in-process orphan —
+        # pidfile kills are commandline-verified (H6) and foreign-process
+        # sidecars are never touched from here.
+        for other_key, other_proc in list(_SIDECAR_PROCS.items()):
+            if _port_in_use(spawn_port):
+                _terminate_proc(other_proc)
+                _SIDECAR_PROCS.pop(other_key, None)
+                _kill_pidfile_sidecar(pid_file=_pid_file_for_key(other_key))
+            if _SIDECAR_PROC is other_proc:
+                _SIDECAR_PROC = None
+        # Pre-M1.5 shared pidfile (port-named), still commandline-verified.
+        if _port_in_use(spawn_port):
+            _kill_pidfile_sidecar(pid_file=_SIDECAR_PID_FILE)
     sidecar_dir = Path(__file__).resolve().parent.parent / "agent-sidecar"
     entry = sidecar_dir / "dist" / "index.js"
     if not entry.is_file():
@@ -248,7 +416,8 @@ def _ensure_sidecar(ctx) -> bool:
         _SIDECAR_LAST_ERROR = "找不到可用的 Linux node（已跳过 PATH 中的 Windows node.exe，如有请安装 Node ≥22.19 或设置 WWP_NODE_BIN）"
         return False
     env = dict(os.environ)
-    env["WWP_AGENT_SIDECAR_PORT"] = str(_sidecar_port())
+    env["WWP_AGENT_SIDECAR_PORT"] = str(spawn_port)
+    env["WWP_AGENT_INSTANCE_ID"] = _instance_id(ctx, token)
     env["WWP_STUDIO_BASE_URL"] = f"http://127.0.0.1:{_studio_port(ctx)}"
     env["WWP_STUDIO_TOKEN"] = token
     # H-08: cache-retention knob rides the library env (PI_CACHE_RETENTION,
@@ -261,11 +430,11 @@ def _ensure_sidecar(ctx) -> bool:
     # Capture child stdout/stderr to a log file (instead of DEVNULL) so a
     # failed spawn leaves actionable evidence instead of silent death.
     try:
-        _log_fh = open(_SIDECAR_LOG_FILE, "ab", buffering=0)
+        _log_fh = open(log_file, "ab", buffering=0)
     except OSError:
         _log_fh = subprocess.DEVNULL
     try:
-        _SIDECAR_PROC = subprocess.Popen(
+        proc = subprocess.Popen(
             [node, str(entry)],
             cwd=str(sidecar_dir),
             env=env,
@@ -274,19 +443,21 @@ def _ensure_sidecar(ctx) -> bool:
     except Exception as exc:
         _SIDECAR_LAST_ERROR = f"拉起 sidecar 失败（{node} {entry}）：{exc}"
         return False
+    _SIDECAR_PROCS[key] = proc
+    _SIDECAR_PROC = proc
     try:
         # H-13 (2): PID file via atomic_write (temp + rename), never a
         # torn direct write a concurrent reader could half-observe.
-        atomic_write(_SIDECAR_PID_FILE, f"{_SIDECAR_PROC.pid}\n".encode("utf-8"))
+        atomic_write(pid_file, f"{proc.pid}\n".encode("utf-8"))
     except OSError:
         pass
     # Cold start (Pi ModelRuntime.create) can take several seconds; allow up
     # to ~12s before declaring the spawn failed.
     for _ in range(48):
         time.sleep(0.25)
-        h = _sidecar_health()
+        h = _sidecar_health(ctx)
         if h is not None and "pi_version" in h:
-            if not _token_matches(h.get("token_hint"), token):
+            if not _instance_matches(h, ctx, token) or not _token_matches(h.get("token_hint"), token):
                 break
             if h.get("ok"):
                 _SIDECAR_LAST_ERROR = ""
@@ -296,15 +467,15 @@ def _ensure_sidecar(ctx) -> bool:
                 f"{h.get('error') or '请检查模型凭据配置'}"
             )
             return False
-        if _SIDECAR_PROC.poll() is not None:
+        if proc.poll() is not None:
             break
     tail = ""
     try:
-        tail = _SIDECAR_LOG_FILE.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1][:300]
+        tail = log_file.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-1][:300]
     except Exception:
         pass
     _SIDECAR_LAST_ERROR = (
-        f"sidecar 启动后未通过健康检查（exit={_SIDECAR_PROC.poll()}，node={node}"
+        f"sidecar 启动后未通过健康检查（exit={proc.poll()}，node={node}"
         + (f"，日志尾行：{tail}" if tail else "")
         + "）"
     )
@@ -548,9 +719,14 @@ def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_requ
 def get(ctx, route, query):
     if route == "health":
         ok = _ensure_sidecar(ctx)
+        # Additive fields only (旧字段全部保留): instance_id/sidecar_port let
+        # operators tell two parallel instances apart; the frontend reads
+        # ok/sidecar_url/node/last_error exactly as before.
         return {
             "ok": ok,
-            "sidecar_url": _sidecar_url(),
+            "sidecar_url": _sidecar_url(ctx),
+            "sidecar_port": _sidecar_port(ctx),
+            "instance_id": _instance_id(ctx, _gateway_token(ctx)),
             "node": _find_node(),
             "last_error": _SIDECAR_LAST_ERROR or None,
         }
@@ -640,7 +816,7 @@ def post(ctx, route: str, data: dict):
     if _tok:
         headers["X-WWP-Sidecar-Token"] = _tok
     req = urllib.request.Request(
-        f"{_sidecar_url()}/agent/prompt",
+        f"{_sidecar_url(ctx)}/agent/prompt",
         data=json.dumps(payload).encode("utf-8"),
         headers=headers,
         method="POST",

@@ -34,9 +34,12 @@ CONCEPT_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="wwp-concept
 
 
 class PipelineError(ValueError):
-    def __init__(self, message: str, status: int = 400):
+    def __init__(self, message: str, status: int = 400, code: str | None = None):
         super().__init__(message)
         self.status = status
+        # Optional §4.15 stable code: server.handle serialises it into the
+        # error body when present; absent keeps the legacy {error} shape.
+        self.code = code
 
 
 def _workspace_meta_path(ctx) -> Path:
@@ -1621,6 +1624,11 @@ def _normalize_conversation(raw: dict, *, default_workspace_id: str = "") -> dic
             # lost-response retry dedupes instead of double-writing.
             **({"client_request_id": schema.clean_str(m.get("client_request_id", ""), 120)}
                if m.get("client_request_id") else {}),
+            # M2 (§4.9 double whitelist): the run-correlation key linking a
+            # persisted message to its runs-ledger row survives the
+            # normalize round-trip instead of being silently dropped.
+            **({"run_id": schema.clean_str(m.get("run_id", ""), 120)}
+               if m.get("run_id") else {}),
         })
     return {
         "id": cid,
@@ -2322,6 +2330,18 @@ def post(ctx, route: str, data: dict):
                 if not path.is_file():
                     raise PipelineError("对话不存在。", 404)
                 path.unlink()
+            # FINAL §4.6 deletion boundary: the conversation's run snapshots
+            # and events go with it (FK CASCADE in run_store); wallpaper-side
+            # review/job references in the works archive are NOT touched.
+            # Ledger cleanup must never veto deleting the conversation
+            # itself: the JSON unlink above is the pre-existing behaviour,
+            # so a store failure degrades to a logged orphan ledger row
+            # (next delete/recovery sweep owns it) instead of a 500.
+            try:
+                from . import run_store
+                run_store.store_for(ctx).delete_conversation_runs(cid)
+            except Exception:
+                log.warning("run ledger cleanup failed for deleted conversation %s; ledger rows orphaned for next sweep", cid, exc_info=True)
             return {"deleted": cid}
         with record_lock(path):
             conv = load_conversation(ctx, cid)

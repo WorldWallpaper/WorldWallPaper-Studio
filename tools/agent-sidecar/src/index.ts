@@ -2,10 +2,14 @@
  * WorldWallpaper Pi sidecar — loopback HTTP server.
  *
  * Endpoints:
- * - GET  /agent/health  -> { ok, pi_version, model?, error?, token_hint? }
+ * - GET  /agent/health  -> { ok, pi_version, model?, error?, token_hint?, instance_id? }
  *   token_hint is the last 6 chars of the configured studio token (never the
  *   full secret): the Python gateway uses it to detect a stale sidecar
  *   left behind by a previous studio run (its token no longer matches).
+ *   instance_id (M1.5, FINAL §3-D9) is WWP_AGENT_INSTANCE_ID when the
+ *   gateway supplies it (data-dir hash + token tail): a present-but-mismatched
+ *   id means a foreign instance's sidecar is squatting on this port and the
+ *   gateway treats it as an orphan. Old fields keep their exact shape.
  * - POST /agent/prompt  -> NDJSON stream (see below) or JSON when
  *   `Accept: application/json` / `?format=json`.
  *   Request:  { conversation_id, message, workspace_id?, current_work_id?,
@@ -27,6 +31,7 @@
  *
  * Configuration (env):
  * - WWP_AGENT_SIDECAR_PORT  listen port (default 4319). Binds 127.0.0.1 only.
+ * - WWP_AGENT_INSTANCE_ID   optional M1.5 handshake id echoed on /agent/health.
  * - WWP_AGENT_MODEL         "provider/model-id" (e.g. anthropic/claude-sonnet-4-5);
  *                           unset = Pi default resolution.
  * - WWP_AGENT_FAKE_MODEL=1  faux provider for local smoke tests (no real model).
@@ -60,7 +65,7 @@ function piVersion(): string {
   }
 }
 
-export function configFromEnv(env: NodeJS.ProcessEnv = process.env): SidecarConfig & { port: number } {
+export function configFromEnv(env: NodeJS.ProcessEnv = process.env): SidecarConfig & { port: number; instanceId?: string } {
   const portRaw = Number.parseInt(env.WWP_AGENT_SIDECAR_PORT ?? '', 10);
   const fake = env.WWP_AGENT_FAKE_MODEL === '1' || env.WWP_AGENT_FAKE_MODEL === 'true';
   return {
@@ -70,6 +75,7 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): SidecarConf
     ...(env.WWP_AGENT_MODEL ? { modelRef: env.WWP_AGENT_MODEL } : {}),
     ...(fake ? { fakeModel: true } : {}),
     ...(env.WWP_AGENT_CWD ? { cwd: env.WWP_AGENT_CWD } : {}),
+    ...(env.WWP_AGENT_INSTANCE_ID ? { instanceId: env.WWP_AGENT_INSTANCE_ID } : {}),
   };
 }
 
@@ -144,6 +150,7 @@ export function createSidecarServer(
   registry: SessionManagerRegistry & { health(): Promise<RegistryHealth> },
   version = piVersion(),
   studioToken?: string,
+  instanceId?: string,
 ) {
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -162,6 +169,11 @@ export function createSidecarServer(
           // Last-6 hint lets the gateway spot a stale orphan sidecar from a
           // previous studio run (rotated request token) without leaking it.
           ...(studioToken ? { token_hint: studioToken.slice(-6) } : {}),
+          // M1.5 additive handshake id (data-dir hash + token tail supplied
+          // by the gateway via env); absent on legacy launches, old fields
+          // above keep their exact shape so older gateways/frontends are
+          // unaffected.
+          ...(instanceId ? { instance_id: instanceId } : {}),
         });
         return;
       }
@@ -190,6 +202,18 @@ export function createSidecarServer(
           return;
         }
         const hints = {
+          // §4.4: trusted attempt metadata rides the authenticated prompt
+          // channel only (X-WWP-Sidecar-Token gated above); carried on
+          // hints, never rendered to the model.
+          ...((str(body._run_id) || str(body._attempt_id) || str(body._attempt_token))
+            ? {
+                attempt: {
+                  ...(str(body._run_id) ? { runId: str(body._run_id) } : {}),
+                  ...(str(body._attempt_id) ? { attemptId: str(body._attempt_id) } : {}),
+                  ...(str(body._attempt_token) ? { attemptToken: str(body._attempt_token) } : {}),
+                },
+              }
+            : {}),
           ...(str(body.workspace_id) ? { workspace_id: str(body.workspace_id) } : {}),
           ...(str(body.current_work_id) ? { current_work_id: str(body.current_work_id) } : {}),
           ...(Array.isArray(body.skill_refs) ? { skill_refs: body.skill_refs.filter((s): s is string => typeof s === 'string') } : {}),
@@ -278,7 +302,7 @@ async function main(): Promise<void> {
   }
   const config = configFromEnv();
   const registry = new SessionManagerRegistry(config);
-  const server = createSidecarServer(registry, piVersion(), config.studioToken);
+  const server = createSidecarServer(registry, piVersion(), config.studioToken, config.instanceId);
   const port = config.port;
   await new Promise<void>((resolve) => server.listen(port, '127.0.0.1', resolve));
   console.log(`[wwp-agent-sidecar] listening on http://127.0.0.1:${port} (pi ${piVersion()})`);

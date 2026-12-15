@@ -104,6 +104,18 @@ export interface ToolBridgeConfig {
   timeoutMs?: number;
 }
 
+/**
+ * FINAL §4.4 attempt credential channel: per-turn trusted metadata set by
+ * the registry from the gateway prompt payload (body-level only). The
+ * raw `_attempt_token` is attached by callPythonTool at the body layer
+ * and is NEVER placed in params, events, logs or model-visible text.
+ */
+export interface AttemptCredential {
+  runId?: string;
+  attemptId?: string;
+  attemptToken?: string;
+}
+
 export type ToolCallObserver = (record: ToolCallRecord) => void;
 
 const DEFAULT_TOOL_TIMEOUT_MS = 120_000;
@@ -119,6 +131,8 @@ export async function callPythonTool(
   conversationId: string,
   params: Record<string, unknown>,
   signal?: AbortSignal,
+  attempt?: AttemptCredential,
+  toolCallId?: string,
 ): Promise<PythonToolEnvelope> {
   const timeoutMs = config.timeoutMs ?? DEFAULT_TOOL_TIMEOUT_MS;
   const controller = new AbortController();
@@ -131,6 +145,13 @@ export async function callPythonTool(
   try {
     const body: Record<string, unknown> = { conversation_id: conversationId, params };
     if (config.studioToken) body._studio_token = config.studioToken;
+    // §4.4 body-layer attempt metadata (trusted channel only; params is
+    // model-controlled and must never carry these keys — Python strips
+    // same-named params keys before verifying).
+    if (attempt?.runId) body._run_id = attempt.runId;
+    if (attempt?.attemptId) body._attempt_id = attempt.attemptId;
+    if (attempt?.attemptToken) body._attempt_token = attempt.attemptToken;
+    if (toolCallId) body._tool_call_id = toolCallId;
     const res = await fetch(`${config.studioBaseUrl}/studio-api/agent-tools/${toolName}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -401,6 +422,7 @@ function makeTool(
   conversationId: string,
   observe?: ToolCallObserver,
   skillGuard?: LoadedSkillRegistry,
+  getAttempt?: () => AttemptCredential | undefined,
 ): ToolDefinition {
   const sameArgCounts = new Map<string, number>();
   const execute: ExecuteFn = async (toolCallId, params, signal) => {
@@ -438,7 +460,10 @@ function makeTool(
       });
       return toToolResult(envelope, name);
     }
-    const envelope = await callPythonTool(config, name, conversationId, params ?? {}, signal);
+    const envelope = await callPythonTool(
+      config, name, conversationId, params ?? {}, signal,
+      getAttempt?.(), toolCallId,
+    );
     if (name === 'load_skill' && envelope.ok && skillGuard) {
       const loadedName = typeof (params as { name?: unknown } | undefined)?.name === 'string' ? (params as { name: string }).name : '';
       if (loadedName) skillGuard.markLoaded(conversationId, loadedName);
@@ -602,6 +627,7 @@ export function buildTools(
   conversationId: string,
   observe?: ToolCallObserver,
   skillGuard?: LoadedSkillRegistry,
+  getAttempt?: () => AttemptCredential | undefined,
 ): ToolDefinition[] {
   const ref = {
     url: Type.String({ description: '参考图 URL' }),
@@ -690,6 +716,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'get_wallpaper',
@@ -707,6 +735,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'create_wallpaper',
@@ -730,6 +760,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
     add(makeTool(
       'revise_plan',
@@ -749,6 +780,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
   add(makeTool(
       'draft_plan',
@@ -767,6 +799,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
   add(makeTool(
       'generate_concept',
@@ -785,6 +818,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
   add(makeTool(
       'build_wallpaper',
@@ -800,6 +834,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'revise_catalog',
@@ -818,6 +854,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
   add(makeTool(
       'draft_catalog',
@@ -834,6 +871,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
   add(makeTool(
       'run_checks',
@@ -851,6 +889,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'get_job_status',
@@ -866,6 +906,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'cancel_job',
@@ -881,6 +923,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'propose_preferences',
@@ -898,6 +942,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'get_preferences',
@@ -912,6 +958,8 @@ export function buildTools(
       config,
       conversationId,
       observe,
+      undefined,
+      getAttempt,
     ));
   add(makeTool(
       'list_skills',
@@ -922,6 +970,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
     add(makeTool(
       'load_skill',
@@ -937,6 +986,7 @@ export function buildTools(
       conversationId,
       observe,
       skillGuard,
+      getAttempt,
     ));
   // Choice card: local-only tool (no Python round-trip, no skill guard) —
   // see makeAskUserQuestionTool. Captured via observe into

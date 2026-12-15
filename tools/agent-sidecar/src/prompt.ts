@@ -62,6 +62,12 @@ export interface TurnContextHints {
   attachments?: unknown[];
   /** Skill catalog entries (name+description only) injected one-line-per-skill. */
   skills?: SkillCatalogEntry[];
+  /**
+   * §4.4 per-attempt credential (trusted metadata channel only). Carried
+   * on hints so prompt() can attach it per-turn; NEVER rendered into
+   * buildTurnContext / model-visible text.
+   */
+  attempt?: { runId?: string; attemptId?: string; attemptToken?: string };
 }
 
 /**

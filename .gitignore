@@ -36,3 +36,8 @@ Thumbs.db
 # generated state, never source. Tracked copies were untracked with
 # `git rm -r --cached studio/` (working-tree files kept).
 studio/
+
+# M2 run ledger (runs.db + WAL sidecars under ctx.data/.runtime/): generated
+# state, never source. The production copy already matches `studio/` above;
+# this pattern also covers any demo/instance .runtime tree outside studio/.
+.runtime/

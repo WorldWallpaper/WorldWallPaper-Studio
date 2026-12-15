@@ -953,6 +953,23 @@ export function ChatView({
       if (e?.name === "AbortError") {
         settleStopped(latest);
       } else {
+        // TODO(M2 runs_v1 wiring, FINAL §3-D5 front-end face): the server
+        // acceptance surface (run-store/accept) already returns 429 /
+        // JOB_RUNNING at the 20/conversation backlog cap, but dispatchTurn
+        // still sends via agent_gateway/prompt, which never produces a
+        // 429 — so a queued-paused park branch here would be dead code.
+        // When dispatchTurn switches to run-store/accept (single-
+        // acceptance cutover, incl. flag-off fallback + _save_turn
+        // compat), add: status===429 -> queued-paused keeping the
+        // original clientRequestId/localId (never re-key), with recovery
+        // via manualDispatch （发送 button, already wired for
+        // queued-paused) after reconciliation. Until that cutover lands,
+        // D5's front-end face is explicitly NOT delivered by this slice.
+        // Reconciliation note (DS review): queued-paused is a pre-existing
+        // status (12 sites: bucket-switch park, stopTask restore, render
+        // enum/buttons) whose only recovery today is manualDispatch —
+        // the 429 wiring above must reconcile with those producers
+        // (same park semantics, same 发送 exit), not invent a second one.
         settleUnknown(latest, e?.message || "网络中断，发送结果未确认。", "网络中断，发送结果未确认");
       }
       return;
@@ -2571,7 +2588,7 @@ export function ChatView({
             />
             {inflightTurn ? (
               <Button type="button" variant="outline" size="sm" className={cn("h-10 shrink-0", coarse && "min-h-11")} disabled={stopWaitPending} onClick={stopWaiting}>
-                <Square className="h-3.5 w-3.5 fill-current" /> {stopWaitPending ? "停止中…" : "停止等待"}
+                <Square className="h-3.5 w-3.5 fill-current" /> {stopWaitPending ? "停止中…" : "停止查看"}
               </Button>
             ) : null}
             {isBusy ? (

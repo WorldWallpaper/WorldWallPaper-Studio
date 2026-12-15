@@ -203,6 +203,8 @@ export class SidecarError extends Error {
 interface TurnState {
   text: string;
   toolCalls: ToolCallRecord[];
+  /** §4.4 per-attempt credential for THIS turn only (body-layer; never emitted/logged). */
+  attempt?: { runId?: string; attemptId?: string; attemptToken?: string };
   pending?: PromptResult['pending_interaction'];
   needsApproval?: PromptResult['pending_interaction'];
   question?: PromptResult['question_request'];
@@ -592,7 +594,7 @@ export class SessionManagerRegistry {
       // observer lands in whatever accumulator is current — which is
       // exactly the running turn's, since tools only execute mid-turn.
       if (entryRef) entryRef.turn.toolCalls.push(rec);
-    }, this.skillGuard);
+    }, this.skillGuard, () => entryRef?.turn?.attempt);
 
     const loader = new DefaultResourceLoader({
       cwd: this.#cwd,
@@ -819,7 +821,12 @@ export class SessionManagerRegistry {
       // kept as a live alias for #project (which writes streamed deltas
       // into entry.turn); cleanup in the finally below restores it so a
       // settled turn never leaks events into the next queued prompt.
-      const turnState: TurnState = { text: '', toolCalls: [], pending: undefined };
+      const turnState: TurnState = {
+        text: '', toolCalls: [], pending: undefined,
+        // §4.4: this turn's attempt credential from trusted hints (never
+        // rendered into model text by buildTurnContext).
+        ...(hints.attempt ? { attempt: hints.attempt } : {}),
+      };
       entry.turn = turnState;
       entry.activeTurn = turnState;
       entry.onEvent = onEvent;

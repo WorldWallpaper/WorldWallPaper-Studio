@@ -150,6 +150,11 @@ def content_type(filename: str) -> str:
 
 
 def create_server(port: int, sources: list[Path], packages: list[Path], *, data_dir=None, demo=False) -> ThreadingHTTPServer:
+    # NOTE (FINAL §3-D3): create_server intentionally does NOT take the
+    # scheduler ownership lock — many in-process tests construct several
+    # servers over one data dir. Ownership is enforced only at the
+    # wwp_preview.main entry point; library callers that need single-
+    # instance guarantees must scheduler_lock.acquire(ctx) themselves.
     ctx = studio.Context(projects.HUB, data_dir or projects.STUDIO/'studio', demo)
     paths = scene_paths(ctx, sources, packages)
 
@@ -283,24 +288,59 @@ def main() -> None:
         if not path.is_file():
             parser.error(f'Package file does not exist: {path}')
 
+    # D3 scheduler ownership (FINAL §3-D3): one instance per data
+    # directory. Taken before the server binds its port so a second
+    # process on the same --demo-dir fails at once, not after serving.
+    # Distinct from the M1.5 sidecar port namespace (separate assertion).
+    from workbench import scheduler_lock
+    from workbench.server import Conflict
+
+    _ownership_ctx = studio.Context(
+        projects.HUB,
+        args.demo_dir or projects.STUDIO / "studio",
+        demo=bool(args.demo_dir),
+    )
+    try:
+        ownership = scheduler_lock.acquire(_ownership_ctx)
+    except Conflict as exc:
+        parser.error(str(exc))
     try:
         server = create_server(args.port, args.source, args.package, data_dir=args.demo_dir, demo=bool(args.demo_dir))
     except (OSError, ValueError) as exc:
+        ownership.release()
         parser.error(str(exc))
     with server:
-        url = f'http://127.0.0.1:{server.server_port}/'
-        from workbench import trends
-        stop = None if args.demo_dir else trends.start_scheduler(server.studio)
-        print(f'WorldWallpaper Studio  {url}', flush=True)
-        if not args.no_open:
-            threading.Timer(0, webbrowser.open, args=(url,)).start()
         try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+            _serve_with_ownership(server, args)
         finally:
-            if stop is not None:
-                stop.set()
+            ownership.release()
+
+
+def _serve_with_ownership(server, args) -> None:
+    url = f'http://127.0.0.1:{server.server_port}/'
+    from workbench import trends
+    stop = None if args.demo_dir else trends.start_scheduler(server.studio)
+    # M2 dispatcher (FINAL §6-M2): single execution thread, started only
+    # when runs_v1 is on — flag-off keeps the legacy sync prompt as the
+    # sole live acceptance path (single-acceptance discipline, §7).
+    dispatcher = None
+    from workbench import run_store as _run_store
+    if _run_store.runs_v1_enabled():
+        from workbench import run_dispatcher as _run_dispatcher
+        dispatcher = _run_dispatcher.dispatcher_for(server.studio).start()
+        print('WorldWallpaper Studio runs_v1 dispatcher started', flush=True)
+    print(f'WorldWallpaper Studio  {url}', flush=True)
+    if not args.no_open:
+        threading.Timer(0, webbrowser.open, args=(url,)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if dispatcher is not None:
+            dispatcher.stop()
+        if stop is not None:
+            stop.set()
 
 
 if __name__ == '__main__':
