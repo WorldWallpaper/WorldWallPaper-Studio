@@ -164,3 +164,133 @@ class HygieneSocketTimeoutTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class H15LogAndHealthTest(unittest.TestCase):
+    """H-15: whitelist JSON logging (no secrets), WARN on swallow/
+    truncate, health/live pure-read (no spawn), D4 gate on new routes."""
+
+    def test_logfmt_whitelist_redacts_secrets(self):
+        import io, json as _json, logging as _logging
+        from workbench import logfmt
+        stream = io.StringIO()
+        handler = _logging.StreamHandler(stream)
+        handler.setFormatter(logfmt.JsonFormatter())
+        lg = _logging.getLogger("workbench.h15test")
+        lg.handlers = [handler]; lg.setLevel(_logging.INFO); lg.propagate = False
+        logfmt.emit(lg, _logging.WARNING, "trends.source_failed",
+                    route="trends/art", conversation_id="conv_h15",
+                    client_request_id="req_h15_1",
+                    message="boom sk-secretvalue123456 token=abc123 _attempt_token=xyz")
+        line = stream.getvalue().strip()
+        rec = _json.loads(line)
+        self.assertEqual(rec["conversation_id"], "conv_h15")
+        self.assertEqual(rec["client_request_id"], "req_h15_1")
+        self.assertEqual(rec["level"], "WARNING")
+        self.assertNotIn("sk-secretvalue123456", line)
+        self.assertNotIn("token=abc123", line)
+        self.assertNotIn("_attempt_token", line)
+        self.assertNotIn("request_token", line)
+        self.assertEqual(set(rec.keys()), set(logfmt.LOG_FIELDS))
+
+    def test_health_live_no_spawn_and_d4_gate(self):
+        """DS blockers 1+3: REAL HTTP through server.handle — D4 gate on
+        health/live+ready (403 without trusted headers, 200 with),
+        legacy health headerless 200, live spawns nothing, and a forged
+        POST error line carries cid+crid with the whitelist field set."""
+        import io, json as _json, logging as _logging
+        from urllib.request import Request as _Req, urlopen as _urlopen
+        from urllib.error import HTTPError as _HTTPError
+        import wwp_preview as _preview
+        from workbench import agent_gateway as _gw
+        from workbench import logfmt as _logfmt
+        # Capture the workbench log stream (server.configure() installs
+        # a stderr handler; swap in our StringIO handler for capture).
+        stream = io.StringIO()
+        _logfmt.configure()
+        root = _logging.getLogger("workbench")
+        cap = _logging.StreamHandler(stream)
+        cap.setFormatter(_logfmt.JsonFormatter())
+        root.addHandler(cap)
+        try:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                inst = _preview.create_server(0, [], [], data_dir=Path(tmp), demo=True)
+                th = threading.Thread(target=inst.serve_forever, daemon=True)
+                th.start()
+                try:
+                    base = f"http://127.0.0.1:{inst.server_port}"
+                    before = dict(_gw._SIDECAR_PROCS)
+                    # No trusted headers -> D4 gate rejects live.
+                    with self.assertRaises(_HTTPError) as denied:
+                        _urlopen(base + "/studio-api/agent-gateway/health/live", timeout=10)
+                    self.assertEqual(denied.exception.code, 403)
+                    # Trusted headers -> 200 {ok,live}, still no spawn.
+                    req = _Req(base + "/studio-api/agent-gateway/health/live",
+                               headers={"X-Studio-Request": "1", "Origin": base,
+                                        "Sec-Fetch-Site": "same-origin"})
+                    with _urlopen(req, timeout=10) as res:
+                        live_body = _json.load(res)
+                    self.assertEqual(live_body, {"ok": True, "live": True})
+                    self.assertEqual(dict(_gw._SIDECAR_PROCS), before,
+                                     "health/live must not spawn/kill the sidecar")
+                    # Legacy health: headerless still answers (compat).
+                    with _urlopen(base + "/studio-api/agent-gateway/health", timeout=15) as res:
+                        legacy = _json.load(res)
+                    self.assertIn("sidecar_url", legacy)
+                    self.assertIn("instance_id", legacy)
+                    # Ready shape: ready == ok and inflight is None (§4.18).
+                    req2 = _Req(base + "/studio-api/agent-gateway/health/ready",
+                                headers={"X-Studio-Request": "1", "Origin": base,
+                                         "Sec-Fetch-Site": "same-origin"})
+                    with _urlopen(req2, timeout=15) as res:
+                        ready = _json.load(res)
+                    self.assertIn("inflight_attempt", ready)
+                    self.assertEqual(ready["ready"], bool(ready["ok"] and ready["inflight_attempt"] is None))
+                    # Forged POST (no token/headers) -> 403 error line
+                    # must carry the stashed cid+crid (server.handle).
+                    forged = {"conversation_id": "conv_h15probe",
+                              "client_request_id": "req_h15probe_1",
+                              "params": {}}
+                    req3 = _Req(base + "/studio-api/agent-tools/list_wallpapers",
+                                data=_json.dumps(forged).encode(),
+                                headers={"Content-Type": "application/json"})
+                    with self.assertRaises(_HTTPError) as denied2:
+                        _urlopen(req3, timeout=10)
+                    self.assertEqual(denied2.exception.code, 403)
+                    lines = [ln for ln in stream.getvalue().splitlines() if ln.strip()]
+                    hit = None
+                    for ln in lines:
+                        try:
+                            rec = _json.loads(ln)
+                        except Exception:
+                            continue
+                        if rec.get("conversation_id") == "conv_h15probe":
+                            hit = rec
+                    self.assertIsNotNone(hit, f"no贯穿行 in logs: {lines[-3:]}")
+                    self.assertEqual(hit["client_request_id"], "req_h15probe_1")
+                    self.assertEqual(set(hit.keys()), set(_logfmt.LOG_FIELDS))
+                    self.assertEqual(hit["event"], "http.error")
+                finally:
+                    inst.shutdown(); inst.server_close(); th.join(timeout=5)
+        finally:
+            try:
+                root.removeHandler(cap)
+            except Exception:
+                pass
+
+    def test_truncate_warns_structured(self):
+        import io, json as _json, logging as _logging
+        from workbench import schema as _schema
+        stream = io.StringIO()
+        handler = _logging.StreamHandler(stream)
+        handler.setFormatter(__import__("workbench.logfmt", fromlist=["JsonFormatter"]).JsonFormatter())
+        lg = _logging.getLogger("workbench.schema")
+        old = lg.handlers[:]; lg.handlers = [handler]; lg.setLevel(_logging.INFO); lg.propagate = False
+        try:
+            _schema._warn_truncate("concepts", "wp_h15", 20, 5)
+        finally:
+            lg.handlers = old
+        rec = _json.loads(stream.getvalue().strip().splitlines()[-1])
+        self.assertEqual(rec["level"], "WARNING")
+        self.assertEqual(rec["event"], "schema.truncate")
+        self.assertEqual(rec["wid"], "wp_h15")

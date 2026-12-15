@@ -307,16 +307,23 @@ def select_context(ctx, rec: dict, stage: str, user_note: str = "", bump_hits: b
                     fr["hits"] = int(fr.get("hits", 0)) + 1
             atomic_write(path, json.dumps(fresh, ensure_ascii=False, indent=2).encode("utf-8"))
 
+    # H-10: prompt_block carries at most 3 rules and 1 excerpt
+    # (≤1800 chars) for EVERY stage (spec §2 verbatim); `rules`/
+    # `playbooks` keep the wider matched view for callers that read
+    # fields directly. bump_hits above is unchanged (hits bump on
+    # the `matched` set inside select_context, before this trim).
+    max_rules = 3
+    max_excerpts = 1
     base = skill_dir(ctx)
     excerpts: list[str] = []
-    for pb in playbooks[:2]:
+    for pb in playbooks[:max_excerpts]:
         pb_file = base / "references" / f"{pb}.md"
         if pb_file.is_file():
             raw = re.sub(r"<!-- LEARNED-ENTRIES:START -->.*?<!-- LEARNED-ENTRIES:END -->", "", pb_file.read_text("utf-8"), flags=re.S).strip()
             excerpts.append(raw[:1800])
 
     prompt_lines = ["【工作台自进化防翻车准则（源自历史创作纠偏，必须严格遵守）】"]
-    for r in matched[:6]:
+    for r in matched[:max_rules]:
         prompt_lines.append(f"- [{r['code']} {r['title']}] {r['rule']}（避坑：{r.get('anti_pattern', '')}）")
     if excerpts:
         prompt_lines.append("\n【匹配的专项技法手册摘录】\n" + "\n\n".join(excerpts))

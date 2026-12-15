@@ -315,6 +315,10 @@ def handle(handler, ctx, method):
                     data = json.loads(handler.rfile.read(length))
                     if not isinstance(data, dict):
                         raise ValueError('需要 JSON 对象。')
+                    # H-15: stash correlation keys for the error log
+                    # (existing keys only; token popped below, never logged).
+                    handler._wwp_cid = str(data.get('conversation_id') or '')
+                    handler._wwp_crid = str(data.get('client_request_id') or '')
                     token = data.pop('_studio_token', None)
                     session_ok = isinstance(token, str) and token.isascii() and secrets.compare_digest(token, ctx.request_token)
                     request_origin = handler.headers.get('Origin')
@@ -339,7 +343,10 @@ def handle(handler, ctx, method):
                     # surface only (trusted headers + lookup triple key);
                     # cookie-isation / three-token separation (H-02) is NOT
                     # done here.
-                    if module == 'run_store':
+                    # H-15: new health/live + health/ready joins the D4
+                    # trusted-header gate (legacy health stays ungated
+                    # for frontend compatibility).
+                    if module == 'run_store' or (module == 'agent_gateway' and route in ('health/live', 'health/ready')):
                         _req_origin = handler.headers.get('Origin')
                         _site = handler.headers.get('Sec-Fetch-Site')
                         _trusted = (
@@ -395,6 +402,29 @@ def handle(handler, ctx, method):
             charset = '; charset=utf-8' if mime.startswith(('text/', 'application/json')) else ''
             handler.send_bytes(target.read_bytes(), mime + charset)
     except Exception as exc:
+        # H-15: structured error log (whitelist fields only — route +
+        # conversation/client keys when the request carried them; never
+        # tokens/credentials). Correlation reuses existing keys only.
+        try:
+            from . import logfmt as _logfmt
+            _logfmt.configure()
+            _q = parse_qs(parts.query)
+            _cid = (_q.get("conversation_id") or [""])[-1]
+            _crid = (_q.get("client_request_id") or [""])[-1]
+            _route = path
+            if method == 'POST':
+                # Body already consumed; correlation keys for POSTs are
+                # recovered from the parsed payload when still in scope
+                # via handler attributes set below (best-effort, empty ok).
+                _cid = _cid or str(getattr(handler, "_wwp_cid", "") or "")
+                _crid = _crid or str(getattr(handler, "_wwp_crid", "") or "")
+            import logging as _logging
+            _logfmt.emit(_logging.getLogger("workbench.server"), _logging.ERROR,
+                         "http.error", route=_route, conversation_id=_cid,
+                         client_request_id=_crid,
+                         message=str(exc)[:300])
+        except Exception:
+            pass
         code = getattr(exc, 'status', None) or getattr(exc, 'status_code', None)
         if not isinstance(code, int):
             code = (

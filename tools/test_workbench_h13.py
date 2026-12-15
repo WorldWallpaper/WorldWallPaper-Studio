@@ -40,8 +40,9 @@ class TruncationLogTest(unittest.TestCase):
         self.assertEqual(len(out["concepts"]), 20)
         joined = "\n".join(cm.output)
         self.assertIn("field=concepts", joined)
-        self.assertIn("wid=h13_cat", joined)
         self.assertIn("dropped=5", joined)
+        # H-15 made the log structured: wid rides as its own field, not in message text.
+        self.assertTrue(any(getattr(r, "wid", "") == "h13_cat" for r in cm.records))
 
     def test_history_truncation_logs_dropped_and_wid(self):
         raw = _rec(history=70)
@@ -50,8 +51,8 @@ class TruncationLogTest(unittest.TestCase):
         self.assertEqual(len(out["history"]), 60)
         joined = "\n".join(cm.output)
         self.assertIn("field=history", joined)
-        self.assertIn("wid=h13_cat", joined)
         self.assertIn("dropped=10", joined)
+        self.assertTrue(any(getattr(r, "wid", "") == "h13_cat" for r in cm.records))
 
     def test_no_truncation_no_warning(self):
         raw = _rec(concepts=3, history=3)

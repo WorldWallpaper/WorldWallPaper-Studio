@@ -18,8 +18,13 @@ import time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
+import logging as _logging
+
+from . import logfmt as _logfmt
 from . import projects
 from .server import Context, Conflict, atomic_write, revision
+
+log = _logging.getLogger("workbench.trends")
 
 
 SOURCES = {"art": "ArtStation · 趋势作品", "anime": "哔哩哔哩 · 动画热门",
@@ -335,6 +340,12 @@ def retry_transient(fn, *, label: str = "provider"):
 
 
 def structured_reply(prompt, schema_definition, provider, images=(), cancel_key: str = ""):
+    # H-10 acceptance 2: structured prompt-length log (prefix chars are
+    # the trimmed surface: static instructions + evo block + digest).
+    try:
+        print(f"[structured_reply] provider={provider} prompt_chars={len(prompt or '')} images={len(images or ())}", flush=True)
+    except Exception:
+        pass
     # H-07: the whole body is one idempotent read-side provider call;
     # wrap it in bounded transient retry (429/5xx/timeout only).
     return retry_transient(
@@ -349,10 +360,19 @@ def _structured_reply_once(prompt, schema_definition, provider, images=(), cance
     if provider == "ollama":
         import base64
         model = os.environ.get("WWP_TRENDS_OLLAMA_MODEL", "qwen3:8b")
+        # H-10: explicit keep_alive/num_ctx (env-overridable, sane defaults)
+        # instead of Ollama's implicit unload/context guessing per call.
+        try:
+            num_ctx = max(1024, int(os.environ.get("WWP_TRENDS_OLLAMA_NUM_CTX", "8192")))
+        except ValueError:
+            num_ctx = 8192
+        keep_alive = os.environ.get("WWP_TRENDS_OLLAMA_KEEP_ALIVE", "5m")
         req = Request("http://127.0.0.1:11434/api/generate", method="POST",
                       headers={"Content-Type": "application/json"},
                       data=encoded({"model": model, "prompt": prompt, "stream": False,
-                                    "format": schema_definition, "options": {"temperature": 0.45},
+                                    "keep_alive": keep_alive,
+                                    "format": schema_definition,
+                                    "options": {"temperature": 0.45, "num_ctx": num_ctx},
                                     **({"images":[base64.b64encode(p.read_bytes()).decode() for p in images]} if images else {})}))
         with urlopen(req, timeout=180) as res:
             value = json.loads(json.loads(res.read(160_000))["response"])
@@ -455,6 +475,9 @@ def _collect(ctx):
                         continue
                     latest[row["id"]] = sampling(row, by_id.get(row["id"]), stamp)
             except Exception as exc:
+                # H-15: source failures WARN (structured) instead of silent swallow.
+                _logfmt.emit(log, _logging.WARNING, "trends.source_failed",
+                             route=f"trends/{s}", message=str(exc)[:220])
                 sources[s] = {**sources.get(s, {}), "label": SOURCES[s], "error": str(exc)[:220]}
     with ThreadPoolExecutor(max_workers=8) as pool:
         list(pool.map(lambda row: thumbnail(ctx, row), latest.values()))
@@ -463,6 +486,8 @@ def _collect(ctx):
     try:
         ideas = suggest(list(latest.values()), settings["ai"])
     except Exception as exc:
+        _logfmt.emit(log, _logging.WARNING, "trends.ai_failed",
+                     route="trends/suggest", message=str(exc)[:220])
         ai_error = str(exc)[:220]
     analyzed_at = now() if ideas else ""
     for i, idea in ideas.items():

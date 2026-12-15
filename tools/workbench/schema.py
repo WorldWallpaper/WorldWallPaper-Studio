@@ -12,6 +12,17 @@ from urllib.parse import urlsplit
 
 log = logging.getLogger(__name__)
 
+
+def _warn_truncate(field: str, wid: str, kept: int, dropped: int, conversation_id: str = "") -> None:
+    # H-15: truncation stays observable AND structured (JSON via logfmt).
+    try:
+        from . import logfmt as _logfmt
+        _logfmt.emit(logging.getLogger("workbench.schema"), logging.WARNING,
+                     "schema.truncate", wid=wid, conversation_id=conversation_id,
+                     message=f"field={field} kept={kept} dropped={dropped}")
+    except Exception:
+        log.warning("schema.truncate field=%s wid=%s kept=%s dropped=%d", field, wid, kept, dropped)
+
 SCHEMA_VERSION = 2
 STAGES = ("planning", "concept", "implementation", "tagging", "archived")
 STAGE_LABELS = {
@@ -434,7 +445,7 @@ def normalize_record(raw: dict) -> dict:
     _raw_concepts = raw.get("concepts") or []
     if isinstance(_raw_concepts, list) and len(_raw_concepts) > 20:
         # H-13 (1): truncation must be observable (dropped count + wid).
-        log.warning("schema.truncate field=concepts wid=%s kept=20 dropped=%d", wid, len(_raw_concepts) - 20)
+        _warn_truncate("concepts", wid, 20, len(_raw_concepts) - 20)
     for c in _raw_concepts[:20]:
         if not isinstance(c, dict):
             continue
@@ -508,7 +519,7 @@ def normalize_record(raw: dict) -> dict:
     _raw_history = raw.get("history") or []
     if isinstance(_raw_history, list) and len(_raw_history) > 60:
         # H-13 (1): truncation must be observable (dropped count + wid).
-        log.warning("schema.truncate field=history wid=%s kept=60 dropped=%d", wid, len(_raw_history) - 60)
+        _warn_truncate("history", wid, 60, len(_raw_history) - 60)
     for h in _raw_history[-60:]:
         if isinstance(h, dict):
             history.append(

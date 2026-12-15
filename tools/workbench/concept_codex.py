@@ -25,6 +25,24 @@ def instructions(ctx):
         raise RuntimeError("工作台未能读取项目的概念图制作 Skill。") from exc
 
 
+# H-10: per-role prefix trim. The full SKILL.md (~1700 chars) was resent
+# on every role (concept + action); generate() now sends an excerpt
+# (frontmatter stripped, first _EXCERPT_MAX chars) plus the task params
+# in `prompt` — the caller keeps passing full text, generate trims it.
+_EXCERPT_MAX = 900
+
+
+def excerpt_skill(skill: str, max_chars: int = _EXCERPT_MAX) -> str:
+    text = (skill or "").lstrip("\ufeff")
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        if end > 0:
+            nl = text.find("\n", end + 1)
+            text = text[nl + 1:] if nl > 0 else ""
+    text = text.strip()
+    return text[:max_chars]
+
+
 def generate(skill, prompt, files, cancel_key: str = "", log_dir=None):
     command = trends.codex_command()
     env = os.environ.copy()
@@ -46,9 +64,9 @@ def generate(skill, prompt, files, cancel_key: str = "", log_dir=None):
                 "-c", 'web_search="disabled"']
         for file in files:
             args.extend(["--image", str(file.resolve())])
-        task = ("执行以下项目 Skill。调用内置生图工具一次，使用随本轮上传的参考图片。"
+        task = ("执行以下项目 Skill 摘录。调用内置生图工具一次，使用随本轮上传的参考图片。"
                 "系统会接收本会话生成的图片，请勿另行复制或绘制文件。\n\n"
-                + skill + "\n\n本次任务\n" + prompt)
+                + excerpt_skill(skill) + "\n\n本次任务参数\n" + prompt)
         log = Path(tmp)/"events.jsonl"
         try:
             with log.open("wb") as out, (errpath.open("wb") if errpath else open(os.devnull, "wb")) as errf:

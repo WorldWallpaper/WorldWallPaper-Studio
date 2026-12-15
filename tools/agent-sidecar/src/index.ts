@@ -48,6 +48,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { SessionManagerRegistry, type NormalizedEvent, type SidecarConfig } from './session.js';
+import { logLine } from './log.js';
 
 export const DEFAULT_PORT = 4319;
 export const DEFAULT_STUDIO_BASE_URL = 'http://127.0.0.1:8787';
@@ -75,6 +76,8 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): SidecarConf
     ...(env.WWP_AGENT_MODEL ? { modelRef: env.WWP_AGENT_MODEL } : {}),
     ...(fake ? { fakeModel: true } : {}),
     ...(env.WWP_AGENT_CWD ? { cwd: env.WWP_AGENT_CWD } : {}),
+    // H-04: durable Pi-session snapshot dir (dispose flush-before-release).
+    ...(env.WWP_AGENT_STATE_DIR ? { stateDir: env.WWP_AGENT_STATE_DIR } : {}),
     ...(env.WWP_AGENT_INSTANCE_ID ? { instanceId: env.WWP_AGENT_INSTANCE_ID } : {}),
   };
 }
@@ -121,6 +124,7 @@ interface RegistryHealth {
   ok: boolean;
   model?: string;
   error?: string;
+  conversations?: string[];
 }
 
 /** H5: loopback + same-origin guard for state-changing routes. */
@@ -166,6 +170,9 @@ export function createSidecarServer(
           pi_version: version,
           ...(h.model ? { model: h.model } : {}),
           ...(h.error ? { error: h.error } : {}),
+          // H-04 additive: live conversation ids so the gateway replays
+          // history only when no live session exists (restart/eviction).
+          ...(Array.isArray(h.conversations) ? { conversations: h.conversations } : {}),
           // Last-6 hint lets the gateway spot a stale orphan sidecar from a
           // previous studio run (rotated request token) without leaking it.
           ...(studioToken ? { token_hint: studioToken.slice(-6) } : {}),
@@ -231,6 +238,26 @@ export function createSidecarServer(
                   .map((s) => ({ name: s.name, description: s.description, ...(typeof s.path === 'string' ? { path: s.path } : {}) })),
               }
             : {}),
+          // H-04: gateway replay (paired plain-text history + successful
+          // load_skill names). Validated here; consumed ONLY on fresh
+          // entry creation in session.ts (appendMessage path).
+          ...((body.replay && typeof body.replay === 'object' && Array.isArray((body.replay as { messages?: unknown }).messages))
+            ? {
+                replay: {
+                  messages: ((body.replay as { messages: unknown[] }).messages)
+                    .filter((m): m is { role: 'user' | 'assistant'; content: string } =>
+                      !!m && typeof m === 'object' &&
+                      ((m as { role?: unknown }).role === 'user' || (m as { role?: unknown }).role === 'assistant') &&
+                      typeof (m as { content?: unknown }).content === 'string')
+                    .map((m) => ({ role: m.role, content: (m.content as string).slice(0, 8000) }))
+                    .filter((m) => m.content)
+                    .slice(-240),
+                  loaded_skill_names: Array.isArray((body.replay as { loaded_skill_names?: unknown }).loaded_skill_names)
+                    ? ([...new Set((body.replay as { loaded_skill_names: unknown[] }).loaded_skill_names.filter((s): s is string => typeof s === 'string' && !!s.trim()))].slice(0, 16))
+                    : [],
+                },
+              }
+            : {}),
         };
         const wantJson =
           url.searchParams.get('format') === 'json' ||
@@ -272,6 +299,12 @@ export function createSidecarServer(
       sendJson(res, 404, { ok: false, error: { code: 'NOT_FOUND', message: `未知路径 ${req.method} ${url.pathname}` } });
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
+      // H-15: same whitelist shape as Python logfmt (route only here;
+      // conversation keys ride the prompt path's own structured lines).
+      // error_code here is a LOG-internal word (not a wire code — the
+      // §4.15 table governs response bodies only).
+      logLine(err instanceof BadRequestError ? 'WARN' : 'ERROR', 'wwp-agent-sidecar', 'http.error',
+        { route: url.pathname, error_code: err instanceof BadRequestError ? 'BAD_REQUEST' : 'INTERNAL', message: detail });
       if (err instanceof BadRequestError) {
         sendJson(res, 400, { ok: false, error: { code: 'BAD_REQUEST', message: detail } });
         return;

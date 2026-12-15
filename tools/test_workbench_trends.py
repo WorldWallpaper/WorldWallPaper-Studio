@@ -126,3 +126,37 @@ class TrendWorkflowTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class H10StructuredPromptTest(unittest.TestCase):
+    """H-10 (4): Ollama branch carries explicit keep_alive/num_ctx."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ctx = trends.Context(Path.cwd(), Path(self.tmp.name))
+
+    def test_ollama_request_has_explicit_keep_alive_and_num_ctx(self):
+        import json as _json
+        captured = {}
+
+        class _Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1):
+                return _json.dumps({"response": _json.dumps({"ok": True})}).encode()
+
+        def fake_urlopen(req, timeout=None):
+            captured["body"] = _json.loads(req.data.decode())
+            return _Resp()
+
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+        with patch.object(trends, "urlopen", fake_urlopen):
+            out = trends._structured_reply_once("探针", schema, "ollama")
+        self.assertEqual(out, {"ok": True})
+        self.assertEqual(captured["body"]["keep_alive"], "5m")
+        self.assertEqual(captured["body"]["options"]["num_ctx"], 8192)
+
+
+if __name__ == "__main__":
+    unittest.main()

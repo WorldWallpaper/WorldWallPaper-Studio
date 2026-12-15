@@ -32,7 +32,7 @@ import threading
 import time
 import urllib.request
 
-from . import agent_gateway, run_store, schema
+from . import agent_gateway, pipeline, run_store, schema
 
 HEARTBEAT_INTERVAL_SEC = 5.0
 HEARTBEAT_MISSES_BEFORE_INTERRUPT = 6  # 6 x 5s = 30s window (§4.18)
@@ -312,6 +312,21 @@ class RunDispatcher:
             "_attempt_id": attempt["attempt_id"],
             "_attempt_token": credential,
         }
+        # H-04: same gateway replay path (no second cold recovery). The
+        # run turn was saved by gateway _save_turn at accept time; replay
+        # window excludes it by client_request_id. Sidecar consumes
+        # replay only on fresh entry creation.
+        try:
+            _conv = pipeline.load_conversation(ctx, run["conversation_id"])
+            _replay = agent_gateway._replay_for_payload(
+                ctx, run["conversation_id"], _conv,
+                exclude_client_request_id=run.get("client_request_id") or "",
+                exclude_last_user=payload["message"],
+            )
+            if _replay is not None:
+                payload["replay"] = _replay
+        except Exception:
+            pass
         headers = {"Content-Type": "application/json", "Accept": "application/json"}
         tok = agent_gateway._gateway_token(ctx)
         if tok:

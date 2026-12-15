@@ -30,13 +30,14 @@
  * Run: npm run build && npm run smoke
  */
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const { SessionManagerRegistry, effectiveIdleEvictMs } = await import('../dist/session.js');
+const { SessionManagerRegistry, effectiveIdleEvictMs, snapshotFromMessages } = await import('../dist/session.js');
 const { createSidecarServer } = await import('../dist/index.js');
-const { buildTools, DOMAIN_TOOL_NAMES, BUILTIN_TOOL_NAMES, LoadedSkillRegistry, requiredSkillFor, toToolResult } = await import('../dist/tools.js');
+const { buildTools, DOMAIN_TOOL_NAMES, BUILTIN_TOOL_NAMES, LoadedSkillRegistry, requiredSkillFor, toToolResult, planPatchSchema } = await import('../dist/tools.js');
 const { BASE_SYSTEM_PROMPT, buildTurnContext } = await import('../dist/prompt.js');
 
 const results = [];
@@ -82,6 +83,26 @@ await check('key tool parameters present', () => {
   assert.deepEqual(Object.keys(byName.ask_user_question.parameters.properties).sort(), ['allow_custom_input', 'allow_multiple', 'default_option_id', 'options', 'question']);
   assert.deepEqual(Object.keys(byName.list_skills.parameters.properties).sort(), []);
   assert.deepEqual(Object.keys(byName.load_skill.parameters.properties).sort(), ['name']);
+});
+// H-09 recorded baseline (fake-model capture, tools.map JSON.stringify of
+// name/label/description/parameters): pre-dedupe 12538 chars, desc 1949.
+// After dedupe: 11961 chars, desc 1372 — threshold pins the RECORDED
+// pre-dedupe number so the wire surface can never silently re-inflate;
+// duplicate-narration counts must stay 0 in tools (rules live once in
+// BASE_SYSTEM_PROMPT: choice-card 1b, 落盘≠确认 rule 4, load_skill 技能规则).
+await check('H-09 tool surface dedupe: serialized chars below recorded baseline', () => {
+  const ser = JSON.stringify(tools.map((t) => ({ name: t.name, label: t.label, description: t.description, parameters: t.parameters })));
+  assert.ok(ser.length <= 12538, `serialized ${ser.length} exceeds recorded baseline 12538`);
+  assert.ok(ser.length < 12538, `expected dedupe saving vs baseline, got ${ser.length}`);
+  assert.equal(ser.split('不代表用户已确认').length - 1, 0, '落盘≠确认 narration must live only in system prompt');
+  assert.equal(ser.split('先 load_skill').length - 1, 0, 'load_skill narration must live only in system prompt');
+  const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+  assert.equal(byName.revise_plan.parameters.properties.patch, planPatchSchema, 'revise_plan.patch must be the shared constant');
+  assert.equal(JSON.stringify(byName.create_wallpaper.parameters.properties.initial_patch), JSON.stringify(planPatchSchema), 'initial_patch must serialize the shared definition');
+  // Anchors still reach the model exactly once (system prompt keeps them).
+  assert.match(BASE_SYSTEM_PROMPT, /禁止在回复正文中再用.*编号罗列/);
+  assert.match(BASE_SYSTEM_PROMPT, /保存本身不代表用户已批准|写入草稿不等于确认通过/);
+  assert.match(BASE_SYSTEM_PROMPT, /守卫按工具核对对应技能|技能守卫/);
 });
 
 // 1. System prompt guards.
@@ -575,6 +596,130 @@ try {
     } finally {
       r06.disposeAll();
     }
+  }
+  // H-04 durable replay (FINAL §3-D6 spike): fresh entry + hints.replay
+  // reaches the provider as paired user/assistant messages via
+  // sessionManager.appendMessage (NOT prompt text, NOT state assignment);
+  // loaded_skill_names rebuild the guard; dispose flushes the snapshot
+  // file BEFORE memory release (observability only — NEVER read back).
+  // Single cold path = gateway replay: reg2 below proves a cold session
+  // WITHOUT replay injects NO snapshot history, then HTTP-layer replay
+  // via POST /agent/prompt proves the index.ts wiring end to end.
+  // Injection purity: buildTurnContext output never contains replay
+  // history (no user-turn impersonation).
+  {
+    const cid = 'smoke-h04-replay';
+    const stateDir = mkdtempSync(join(tmpdir(), 'wwp-h04-smoke-'));
+    const { fauxAssistantMessage, fauxToolCall } = await import('@earendil-works/pi-ai');
+    const flatten = (c) => typeof c === 'string' ? c : Array.isArray(c) ? c.map((p) => (p && typeof p === 'object' && 'text' in p) ? String(p.text ?? '') : '').join('') : '';
+    const reg1 = new SessionManagerRegistry({ studioBaseUrl: 'http://127.0.0.1:9', fakeModel: true, cwd: process.cwd(), stateDir });
+    try {
+      await reg1.prompt('smoke-h04-warm', 'warm', {}, () => {});
+      const captured = [];
+      const cap = (reply) => (context) => {
+        captured.push(context.messages.map((m) => ({ role: m.role, text: flatten(m.content) })));
+        return fauxAssistantMessage(reply);
+      };
+      reg1.setFakeResponses([cap('hist-reply')]);
+      const hints = { replay: { messages: [
+        { role: 'user', content: 'HIST-USER marker-otter' },
+        { role: 'assistant', content: 'HIST-ASST answer-seal' },
+      ], loaded_skill_names: ['worldwallpaper-planning'] } };
+      await reg1.prompt(cid, 'PROBE-TURN recall?', hints, () => {});
+      await check('H-04 replay reaches provider as paired messages (appendMessage path)', () => {
+        const ctx = captured.at(-1);
+        const texts = ctx.map((m) => m.text).join('\n');
+        assert.ok(texts.includes('marker-otter'), texts);
+        assert.ok(texts.includes('answer-seal'), texts);
+        assert.ok(texts.includes('PROBE-TURN recall?'), texts);
+        const histUser = ctx.find((m) => m.text.includes('marker-otter'));
+        const histAsst = ctx.find((m) => m.text.includes('answer-seal'));
+        assert.equal(histUser.role, 'user');
+        assert.equal(histAsst.role, 'assistant');
+        // Current turn appears exactly once (gateway excluded it).
+        assert.equal(texts.split('PROBE-TURN recall?').length - 1, 1, texts);
+      });
+      await check('H-04 injection purity: buildTurnContext carries no replay history', () => {
+        const ctxText = buildTurnContext(hints);
+        assert.ok(!ctxText.includes('marker-otter'), ctxText);
+        assert.ok(!ctxText.includes('answer-seal'), ctxText);
+        assert.ok(!ctxText.includes('HIST-USER'), ctxText);
+      });
+      await check('H-04 skill guard rebuilt from replay facts', () => {
+        assert.equal(reg1.skillGuard.hasLoaded(cid, 'worldwallpaper-planning'), true);
+        assert.equal(reg1.skillGuard.hasLoaded(cid, 'worldwallpaper-catalog'), false);
+      });
+      // Restart simulation: dispose flushes, new registry recovers.
+      reg1.dispose(cid);
+      await check('H-04 dispose flushes snapshot before release', () => {
+        const snapPath = join(stateDir, `${cid}.json`);
+        assert.ok(existsSync(snapPath), `snapshot missing at ${snapPath}`);
+        const snap = JSON.parse(readFileSync(snapPath, 'utf8'));
+        assert.equal(snap.version, 1);
+        assert.ok(snap.messages.some((m) => m.content.includes('marker-otter')), JSON.stringify(snap.messages));
+        assert.ok(snap.loaded_skills.includes('worldwallpaper-planning'), JSON.stringify(snap.loaded_skills));
+        assert.ok(!reg1.getSession(cid), 'memory released after flush');
+      });
+      const reg2 = new SessionManagerRegistry({ studioBaseUrl: 'http://127.0.0.1:9', fakeModel: true, cwd: process.cwd(), stateDir });
+      try {
+        await reg2.prompt('smoke-h04-warm2', 'warm', {}, () => {});
+        reg2.setFakeResponses([cap('cold-reply')]);
+        // No gateway replay on this cold build: snapshot must NOT inject
+        // (single cold path; snapshot is observability/backup only).
+        await reg2.prompt(cid, 'AFTER-RESTART probe', {}, () => {});
+        await check('H-04 cold build without replay injects NO snapshot history', () => {
+          const texts = captured.at(-1).map((m) => m.text).join('\n');
+          assert.ok(!texts.includes('marker-otter'), texts);
+          assert.ok(!texts.includes('answer-seal'), texts);
+          assert.ok(texts.includes('AFTER-RESTART probe'), texts);
+          assert.equal(reg2.skillGuard.hasLoaded(cid, 'worldwallpaper-planning'), false);
+          assert.equal(reg2.skillGuard.hasLoaded(cid, 'worldwallpaper-catalog'), false);
+        });
+        // HTTP layer: POST /agent/prompt with replay body must flow
+        // through index.ts validation -> hints.replay -> appendMessage.
+        // `base` is the OUTER registry's server, so script/check it.
+        registry.setFakeResponses([cap('http-replay-reply')]);
+        const httpRes = await fetch(`${base}/agent/prompt?format=json`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', accept: 'application/json' },
+          body: JSON.stringify({ conversation_id: cid, message: 'HTTP-REPLAY probe', replay: hints.replay }),
+        });
+        assert.equal(httpRes.status, 200);
+        await httpRes.json();
+        await check('H-04 HTTP replay body reaches provider + rebuilds guard', () => {
+          const texts = captured.at(-1).map((m) => m.text).join('\n');
+          assert.ok(texts.includes('marker-otter'), texts);
+          assert.ok(texts.includes('answer-seal'), texts);
+          assert.ok(texts.includes('HTTP-REPLAY probe'), texts);
+          assert.equal(registry.skillGuard.hasLoaded(cid, 'worldwallpaper-planning'), true);
+          assert.equal(registry.skillGuard.hasLoaded(cid, 'worldwallpaper-catalog'), false);
+        });
+        const snap2 = snapshotFromMessages([{ role: 'system', content: 'x' }, { role: 'user', content: 'u' }, { role: 'assistant', content: [{ type: 'text', text: 'a' }] }], ['s1', 's1']);
+        assert.deepEqual(snap2.messages, [{ role: 'user', content: 'u' }, { role: 'assistant', content: 'a' }]);
+        assert.deepEqual(snap2.loaded_skills, ['s1']);
+      } finally {
+        reg2.disposeAll();
+      }
+    } finally {
+      reg1.disposeAll();
+    }
+  }
+  // H-15 TS log shape (minimal): logRecord whitelist + redaction.
+  // (Full stderr capture needs a subprocess; the pure builder is the
+  // same code path logLine emits, and Python HTTP tests cover the wire.)
+  {
+    const { logRecord, LOG_FIELDS } = await import('../dist/log.js');
+    await check('H-15 TS logRecord whitelist + secret redaction', () => {
+      const rec = logRecord('WARN', 'wwp-agent-sidecar', 'http.error', {
+        route: '/agent/prompt', conversation_id: 'conv_h15ts',
+        message: 'boom attempt_token=barevalue123 api_key: hunter2',
+      });
+      assert.deepEqual(Object.keys(rec).sort(), [...LOG_FIELDS].sort());
+      const line = JSON.stringify(rec);
+      assert.ok(!line.includes('barevalue123'), line);
+      assert.ok(!line.includes('hunter2'), line);
+      assert.equal(rec.conversation_id, 'conv_h15ts');
+    });
   }
 } finally {
   registry.disposeAll();

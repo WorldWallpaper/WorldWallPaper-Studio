@@ -496,6 +496,50 @@ function makeTool(
 const optionalStringArray = (description: string) =>
   Type.Optional(Type.Array(Type.String(), { description }));
 
+// H-09: shared plan-patch schema (single module-level definition).
+// create_wallpaper.initial_patch and revise_plan.patch reference THIS
+// object, so the wire serializes one definition per tool from one source
+// (previously each buildTools() call rebuilt it inline; hoisting keeps
+// the serialized shape identical and makes drift impossible).
+export const attributesSchema = Type.Object(
+  {
+    render_stack: Type.Optional(Type.String({ description: '渲染技术栈枚举，如 webgl_2d_sprite/webgl_three/webgl_splat/webgl_shader_2d/lua_canvas_2d5/star_signal_2d5/filament_glb' })),
+    art_style: Type.Optional(Type.String({ description: '艺术风格，如 手绘水彩插画' })),
+    category: Type.Optional(Type.String({ description: '题材分类，如 治愈萌宠' })),
+    interaction_mode: Type.Optional(Type.String({ description: '交互模式枚举 tap_and_inspect/page_scroll/step_view/icon_physics' })),
+    capabilities: Type.Optional(Type.Array(Type.String(), { description: '情境能力 time/media/weather/alert/layout/gyro' })),
+    target_aspects: Type.Optional(Type.Array(Type.String(), { description: '目标适配比例，如 9:20/9:16/1:1/16:9' })),
+    mood: Type.Optional(Type.String({ description: '情绪基调，如 安静治愈' })),
+    requires_action_image: Type.Optional(Type.Boolean({ description: '是否需要动作图' })),
+  },
+  { additionalProperties: false },
+);
+export const planSchema = Type.Object(
+  {
+    title: Type.Optional(Type.String({ description: '壁纸名称' })),
+    subtitle: Type.Optional(Type.String({ description: '一句话卖点' })),
+    composition: Type.Optional(Type.String({ description: '桌面构图与取景留白' })),
+    motion: Type.Optional(Type.String({ description: '动态反馈与待机微动' })),
+    storyboard: Type.Optional(Type.String({ description: '转场分镜与图层拆分' })),
+    linkages: Type.Optional(Type.Array(Type.String(), { description: '交互联动条目（触发→反馈→收束）' })),
+    references: Type.Optional(
+      Type.Array(Type.Record(Type.String(), Type.Unknown(), { description: '参考条目 {kind,url,title,borrow,image,role?}' }), {
+        description: '参考资料（不传则保持现有值）',
+      }),
+    ),
+    open_questions: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()), { description: '待确认问题' })),
+  },
+  { additionalProperties: false },
+);
+/** Shared by create_wallpaper.initial_patch + revise_plan.patch (H-09). */
+export const planPatchSchema = Type.Object(
+  {
+    attributes: Type.Optional(attributesSchema),
+    plan: Type.Optional(planSchema),
+  },
+  { additionalProperties: false },
+);
+
 // --- ask_user_question: local choice card (design §1.2–§1.4) -----------------
 // Deliberately NOT a makeTool/callPythonTool bridge: the card needs no
 // server state (no archive write, no interaction_drafts row, no wid lookup),
@@ -608,7 +652,10 @@ function makeAskUserQuestionTool(conversationId: string, observe?: ToolCallObser
   return defineTool({
     name: 'ask_user_question',
     label: 'Ask user',
-    description: '当创作意图不明确（主体/风格/比例/交互等关键维度缺失或互斥）时，用此工具向用户发起结构化澄清，渲染为可点击/可键盘选择的选择卡。调用后本轮应停止正文列举，不要在回复正文中再列编号选项。一个问题一轮；需要多问时在用户答完后下一轮再问。',
+    // H-09 dedupe: full choice-card rules live ONLY in BASE_SYSTEM_PROMPT
+    // rule 1b; this description carries a one-line pointer (same wire text
+    // the model needs at call time, no second narration).
+    description: '结构化澄清选择卡（规则见系统提示 1b）：一轮一问，question 一句话、options 2~6 项；调用后正文不要再列编号选项。',
     parameters,
     execute: execute as never,
   });
@@ -635,43 +682,8 @@ export function buildTools(
     borrow: Type.Optional(Type.String({ description: '要借鉴的构图/风格要素' })),
   };
 
-  const attributesSchema = Type.Object(
-    {
-      render_stack: Type.Optional(Type.String({ description: '渲染技术栈枚举，如 webgl_2d_sprite/webgl_three/webgl_splat/webgl_shader_2d/lua_canvas_2d5/star_signal_2d5/filament_glb' })),
-      art_style: Type.Optional(Type.String({ description: '艺术风格，如 手绘水彩插画' })),
-      category: Type.Optional(Type.String({ description: '题材分类，如 治愈萌宠' })),
-      interaction_mode: Type.Optional(Type.String({ description: '交互模式枚举 tap_and_inspect/page_scroll/step_view/icon_physics' })),
-      capabilities: Type.Optional(Type.Array(Type.String(), { description: '情境能力 time/media/weather/alert/layout/gyro' })),
-      target_aspects: Type.Optional(Type.Array(Type.String(), { description: '目标适配比例，如 9:20/9:16/1:1/16:9' })),
-      mood: Type.Optional(Type.String({ description: '情绪基调，如 安静治愈' })),
-      requires_action_image: Type.Optional(Type.Boolean({ description: '是否需要动作图' })),
-    },
-    { additionalProperties: false },
-  );
-  const planSchema = Type.Object(
-    {
-      title: Type.Optional(Type.String({ description: '壁纸名称' })),
-      subtitle: Type.Optional(Type.String({ description: '一句话卖点' })),
-      composition: Type.Optional(Type.String({ description: '桌面构图与取景留白' })),
-      motion: Type.Optional(Type.String({ description: '动态反馈与待机微动' })),
-      storyboard: Type.Optional(Type.String({ description: '转场分镜与图层拆分' })),
-      linkages: Type.Optional(Type.Array(Type.String(), { description: '交互联动条目（触发→反馈→收束）' })),
-      references: Type.Optional(
-        Type.Array(Type.Record(Type.String(), Type.Unknown(), { description: '参考条目 {kind,url,title,borrow,image,role?}' }), {
-          description: '参考资料（不传则保持现有值）',
-        }),
-      ),
-      open_questions: Type.Optional(Type.Array(Type.Record(Type.String(), Type.Unknown()), { description: '待确认问题' })),
-    },
-    { additionalProperties: false },
-  );
-  const planPatchSchema = Type.Object(
-    {
-      attributes: Type.Optional(attributesSchema),
-      plan: Type.Optional(planSchema),
-    },
-    { additionalProperties: false },
-  );
+  // H-09: attributesSchema/planSchema/planPatchSchema are the
+  // module-level shared constants above (single definition).
   const aspectEntry = Type.Object(
     {
       id: Type.String({ description: '比例 id：9:20/9:16/1:1/16:9' }),
@@ -741,7 +753,7 @@ export function buildTools(
   add(makeTool(
       'create_wallpaper',
       'Create wallpaper',
-      '新建壁纸。wid 由工具生成，你不要自造。带 initial_patch 时：你必须先 load_skill 加载 worldwallpaper-planning 再产出完整结构化规划，工具会把它落盘为可审阅的规划版本（不代表用户已确认）；不带 initial_patch 时只建规划骨架，返回值 draft_started 表明是否还有异步草稿在跑。',
+      '新建壁纸（wid 由工具生成）。带 initial_patch=完整结构化规划（技能/落盘语义见系统提示规则 4 与技能规则）；不带则只建骨架，draft_started 表明草稿是否在跑。',
       Type.Object(
         {
           idea: Type.String({ description: '创作想法（自然语言，写清主体/风格/比例等要素）' }),
@@ -765,7 +777,7 @@ export function buildTools(
     add(makeTool(
       'revise_plan',
       'Revise plan',
-      '在 planning 阶段以结构化 patch 修订属性与规划，落盘为可审阅版本（不代表用户已确认规划）。先 load_skill 加载 worldwallpaper-planning 再产出 patch；需要候选稿时先调 draft_plan。',
+      'planning 阶段以结构化 patch 修订属性与规划（守卫/落盘语义见系统提示规则 4 与技能规则；候选稿先调 draft_plan）。',
       Type.Object(
         {
           wid: Type.String({ description: '目标作品 wid（不得是引用作品）' }),
@@ -785,7 +797,7 @@ export function buildTools(
   add(makeTool(
       'draft_plan',
       'Draft plan',
-      '显式草稿（异步句柄）：提交即返回 job_id+pending，候选稿生成后用 get_job_status({job_id}) 取 result（不落盘、不推进版本、不代表已确认）。idea=新建场景，或 wid+instruction=修订场景，二选一。取到候选稿审阅修改后，再用 revise_plan/create_wallpaper.initial_patch 落盘；句柄仅进程内存，重启后失效需重新提交。',
+      '显式草稿（异步句柄）：返回 job_id+pending，用 get_job_status 取 result（不落盘，落盘语义见系统提示规则 4/技能规则）。idea=新建或 wid+instruction=修订，二选一；审阅后用 revise_plan/initial_patch 落盘；句柄仅进程内存。',
       Type.Object(
         {
           idea: Type.Optional(Type.String({ description: '新建场景的创作想法（与 wid 二选一）' })),
@@ -804,7 +816,7 @@ export function buildTools(
   add(makeTool(
       'generate_concept',
       'Generate concept',
-      '为已确认规划生成概念图/动作图。prompt 必填：由你拼好完整生图提示词（先 load_skill 加载 wallpaper-concept-art，按已确认规划与桌面构图写清主体、取景与画面要求）；工具只加固定竖屏格式前缀后启动生图，细节请写进 prompt 正文。长任务只返回 job 句柄；生成结果需用户确认，状态以 get_job_status / 任务事件为准。',
+      '为已确认规划生成概念图/动作图。prompt 必填完整生图提示词（拼法见技能规则；工具只加固定竖屏格式前缀）。长任务只返回句柄，状态以 get_job_status 为准。',
       Type.Object(
         {
           wid: Type.String({ description: '目标作品 wid' }),
@@ -840,7 +852,7 @@ export function buildTools(
   add(makeTool(
       'revise_catalog',
       'Revise catalog',
-      '以结构化 patch 修订标签与适配比例，落盘为可审阅版本（不代表用户已确认入库）。先 load_skill 加载 worldwallpaper-catalog 再产出 patch；patch 只接受 aspect_note/supported_aspects/tags/archived_paths（confirmed 是确认状态，不要传）。draft_catalog 返回的候选 catalog 里取 aspect_note/supported_aspects/tags 子集作 patch。需要候选稿时先调 draft_catalog。',
+      '以结构化 patch 修订标签与适配比例（守卫/落盘语义见系统提示规则 4 与技能规则；patch 只接受 aspect_note/supported_aspects/tags/archived_paths，confirmed 不要传）。',
       Type.Object(
         {
           wid: Type.String({ description: '目标作品 wid' }),
@@ -859,7 +871,7 @@ export function buildTools(
   add(makeTool(
       'draft_catalog',
       'Draft catalog',
-      '显式草稿（异步句柄）：提交即返回 job_id+pending，用 get_job_status({job_id}) 取 result.catalog（不落盘、不代表已确认入库）。catalog 中的 aspect_note/supported_aspects/tags 子集可直接作为 revise_catalog 的 patch；confirmed 是确认状态字段，不要传入 patch，archived_paths 常规修订也不要传。句柄仅进程内存。',
+      '显式草稿（异步句柄）：用 get_job_status 取 result.catalog（不落盘，语义见 revise_catalog）。aspect_note/supported_aspects/tags 子集可直接作 revise_catalog 的 patch。句柄仅进程内存。',
       Type.Object(
         {
           wid: Type.String({ description: '目标作品 wid' }),

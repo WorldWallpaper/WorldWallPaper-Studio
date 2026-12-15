@@ -68,6 +68,17 @@ export interface TurnContextHints {
    * buildTurnContext / model-visible text.
    */
   attempt?: { runId?: string; attemptId?: string; attemptToken?: string };
+  /**
+   * H-04 durable replay (gateway-built, FINAL §3-D6 spike §6-M4): paired
+   * plain-text history injected into a FRESH Pi session before the live
+   * turn via `sessionManager.appendMessage`, plus successful load_skill
+   * names rebuilt into the skill guard. NEVER rendered by
+   * buildTurnContext (history must not impersonate the current user turn).
+   */
+  replay?: {
+    messages: { role: 'user' | 'assistant'; content: string }[];
+    loaded_skill_names?: string[];
+  };
 }
 
 /**

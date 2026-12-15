@@ -420,6 +420,12 @@ def _ensure_sidecar(ctx) -> bool:
     env["WWP_AGENT_INSTANCE_ID"] = _instance_id(ctx, token)
     env["WWP_STUDIO_BASE_URL"] = f"http://127.0.0.1:{_studio_port(ctx)}"
     env["WWP_STUDIO_TOKEN"] = token
+    # H-04: durable Pi-session snapshots live beside conversations
+    # (ctx.data/pi-sessions/). dispose() flushes before releasing.
+    try:
+        env["WWP_AGENT_STATE_DIR"] = str(Path(ctx.data) / "pi-sessions")
+    except Exception:
+        pass
     # H-08: cache-retention knob rides the library env (PI_CACHE_RETENTION,
     # resolved by pi-ai anthropic-messages itself). Only forwarded when
     # the operator set it upstream; we never invent a default tier here —
@@ -589,6 +595,154 @@ def _question_from_tool_calls(tool_calls) -> dict | None:
     return rebuilt
 
 
+# H-04 durable replay (FINAL §3-D6 spike, §6-M4): probe on Pi 1.10.0 proved
+# `session.prompt(text)` takes text only and `agent.state.messages = [...]`
+# is discarded by the next projection refresh, while
+# `sessionManager.appendMessage(msg)` entries DO reach the provider as
+# paired user/assistant messages. The sidecar therefore accepts history
+# ONLY through the gateway-built `replay` field below (injected into a
+# freshly created session before the current turn) — no second cold path.
+_REPLAY_DEFAULT_TURNS = 20
+_REPLAY_MAX_TURNS = 120
+_REPLAY_MAX_CONTENT = 8000
+
+
+def _replay_turns() -> int:
+    try:
+        n = int(os.environ.get("WWP_REPLAY_TURNS", "") or _REPLAY_DEFAULT_TURNS)
+    except (TypeError, ValueError):
+        n = _REPLAY_DEFAULT_TURNS
+    return max(0, min(n, _REPLAY_MAX_TURNS))
+
+
+def _loaded_skill_facts(tool_calls) -> list[dict]:
+    """H-04: successful load_skill calls from one turn's tool_calls, as
+    persisted history facts (name+ok whitelist). Error calls never land —
+    the guard rebuild reads facts, never a session-level boolean."""
+    out: list[dict] = []
+    if not isinstance(tool_calls, list):
+        return out
+    for tc in tool_calls:
+        if not isinstance(tc, dict) or tc.get("name") != "load_skill" or tc.get("ok") is not True:
+            continue
+        args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+        name = schema.clean_str((args or {}).get("name", ""), 96)
+        if name and name not in [x["name"] for x in out]:
+            out.append({"name": name, "ok": True})
+    return out[:8]
+
+
+def _build_replay(conv: dict | None, *, exclude_client_request_id: str = "", exclude_last_user: str = "") -> dict:
+    """Near-N-turn replay window from the persisted conversation.
+
+    Turns are user messages (plus their following assistant reply when
+    present). The current turn (matched by client_request_id, or the
+    trailing unanswered user message for legacy clients) is excluded so
+    it is never injected twice — sidecar prompt() sends it as the live
+    message. A trailing user message with no assistant reply is an
+    unanswered current turn by construction (post() saves it via
+    _save_turn before forwarding), so it is always stripped.
+    Returns {messages:[{role,content}], loaded_skill_names:[...]}."""
+    empty = {"messages": [], "loaded_skill_names": []}
+    if not isinstance(conv, dict):
+        return empty
+    msgs = [m for m in (conv.get("messages") or []) if isinstance(m, dict) and m.get("content")]
+    if msgs and msgs[-1].get("role") == "user":
+        msgs = msgs[:-1]
+    exclude_id = schema.clean_str(exclude_client_request_id or "", 120)
+    if exclude_id:
+        for idx in range(len(msgs) - 1, -1, -1):
+            m = msgs[idx]
+            if m.get("role") == "user" and m.get("client_request_id") == exclude_id:
+                # Drop that user turn AND its assistant reply (lost-response
+                # retry must not replay the turn it is about to re-answer).
+                rest = msgs[idx + 1:]
+                if rest and rest[0].get("role") == "assistant":
+                    rest = rest[1:]
+                msgs = msgs[:idx] + rest
+                break
+    elif exclude_last_user and msgs:
+        # Legacy no-client-key path: the just-saved current user turn is
+        # the trailing user message; drop it (and any reply, which by
+        # construction should not exist yet for the live path).
+        clean = schema.clean_str(exclude_last_user, _REPLAY_MAX_CONTENT)
+        for idx in range(len(msgs) - 1, -1, -1):
+            m = msgs[idx]
+            if m.get("role") == "user" and schema.clean_str(m.get("content", ""), _REPLAY_MAX_CONTENT) == clean:
+                rest = msgs[idx + 1:]
+                if rest and rest[0].get("role") == "assistant":
+                    rest = rest[1:]
+                msgs = msgs[:idx] + rest
+                break
+    turns = _replay_turns()
+    if not msgs:
+        return empty
+    # H-04 fix (DS blocker 1): loaded_skill_names scan the FULL history
+    # facts (deduped, cap 16) — only `messages` is window-limited. A skill
+    # loaded 25 turns ago must still satisfy the guard after restart.
+    skill_names: list[str] = []
+    for m in msgs:
+        if m.get("role") == "user":
+            continue
+        for fact in (m.get("loaded_skills") or []):
+            if isinstance(fact, dict) and fact.get("ok") is True:
+                name = schema.clean_str(fact.get("name", ""), 96)
+                if name and name not in skill_names:
+                    skill_names.append(name)
+    if turns <= 0:
+        return {"messages": [], "loaded_skill_names": skill_names[:16]}
+    # Slice by user-turn windows: keep the last `turns` user messages and
+    # everything after the first of them.
+    user_positions = [i for i, m in enumerate(msgs) if m.get("role") == "user"]
+    if len(user_positions) > turns:
+        msgs = msgs[user_positions[-turns]:]
+    out_msgs = []
+    for m in msgs:
+        role = "user" if m.get("role") == "user" else "assistant"
+        out_msgs.append({
+            "role": role,
+            "content": schema.clean_str(m.get("content", ""), _REPLAY_MAX_CONTENT),
+        })
+    # A window starting mid-pair with a leading assistant message is fine
+    # for appendMessage injection (probe-verified); keep roles truthful.
+    return {"messages": out_msgs, "loaded_skill_names": skill_names[:16]}
+
+
+def _live_conversations(ctx) -> set[str] | None:
+    """Live sidecar conversation ids via GET /agent/health (additive
+    `conversations` list). None = unknown (old sidecar / unreachable):
+    caller treats unknown as no-live-session and replays — safe because
+    the sidecar only consumes replay on fresh entry creation."""
+    try:
+        with urllib.request.urlopen(f"{_sidecar_url(ctx)}/agent/health", timeout=2) as r:
+            body = json.loads(r.read().decode("utf-8", "replace") or "{}")
+    except Exception:
+        return None
+    if not isinstance(body, dict) or not isinstance(body.get("conversations"), list):
+        return None
+    return {str(x) for x in body["conversations"] if isinstance(x, str)}
+
+
+def _replay_for_payload(ctx, cid: str, conv: dict | None, *, exclude_client_request_id: str = "",
+                        exclude_last_user: str = "") -> dict | None:
+    """H-04 single replay assembly (gateway post + run dispatcher share
+    this so the two paths cannot drift): returns the replay dict only
+    when the sidecar has no live session for cid (unknown counts as
+    no-live — sidecar consumes replay only on fresh entry creation).
+    None = no replay field should be sent."""
+    live = _live_conversations(ctx)
+    if live is not None and cid in live:
+        return None
+    try:
+        replay = _build_replay(conv, exclude_client_request_id=exclude_client_request_id,
+                               exclude_last_user=exclude_last_user)
+    except Exception:
+        return None
+    if replay.get("messages") or replay.get("loaded_skill_names"):
+        return replay
+    return None
+
+
 def _attachment_refs(attachments) -> list[dict]:
     # H4: sidecar prompt must never carry full attachment binaries/data URLs
     # every turn. Send only name/kind/url (+ a short text preview for text
@@ -668,7 +822,7 @@ def _remove_last_user_turn(ctx, cid: str, content: str) -> dict | None:
 
 
 def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_request: dict | None = None,
-                    work_id_hint: str = "") -> dict:
+                    work_id_hint: str = "", tool_calls=None) -> dict:
     # Phase A (FINAL §4.8): the conversation current-work pointer only
     # moves when it still equals this turn's submitted hint. A pointer the
     # user changed mid-turn (switching works in another tab) is never
@@ -697,6 +851,12 @@ def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_requ
             card["turn_id"] = mid
             card["created_at"] = schema.now_iso()
             msg["question_request"] = card
+        # H-04 (§4.9): persist successful load_skill facts so the skill
+        # guard can be rebuilt from history after restart/eviction.
+        # Omitted entirely when the turn loaded nothing (legacy shape).
+        facts = _loaded_skill_facts(tool_calls)
+        if facts:
+            msg["loaded_skills"] = facts
             # Hand the backfilled card back to the caller via the message we
             # just appended (post() reads it from the saved conversation).
         conv["messages"].append(msg)
@@ -717,6 +877,37 @@ def _save_assistant(ctx, cid: str, text: str, work_ids: list[str], question_requ
 
 
 def get(ctx, route, query):
+    # H-15 health split (FINAL D4 + §4.18):
+    # - health/live: PURE read-only (never spawns/kills the sidecar;
+    #   liveness = this Python process answers). No sidecar probe at all.
+    # - health/ready: ready := sidecar_ok AND inflight_attempt is None
+    #   (§4.18 truth source is the attempt in-flight marker, NOT
+    #   /agent/health — a green sidecar probe must never mask a busy
+    #   dispatch slot). inflight_attempt is still reported verbatim so
+    #   consumers can distinguish "sidecar down" from "slot busy".
+    #   Both live/ready are NEW GET routes gated in server.handle by
+    #   the same D4 trusted-header combination.
+    # - health (legacy): unchanged deep behavior for existing frontend.
+    if route == "health/live":
+        return {"ok": True, "live": True}
+    if route == "health/ready":
+        ok = _ensure_sidecar(ctx)
+        inflight = None
+        try:
+            from . import run_dispatcher as _rd
+            inflight = _rd.dispatcher_for(ctx).inflight_attempt()
+        except Exception:
+            inflight = None
+        return {
+            "ok": ok,
+            "ready": bool(ok and inflight is None),
+            "inflight_attempt": inflight,
+            "sidecar_url": _sidecar_url(ctx),
+            "sidecar_port": _sidecar_port(ctx),
+            "instance_id": _instance_id(ctx, _gateway_token(ctx)),
+            "node": _find_node(),
+            "last_error": _SIDECAR_LAST_ERROR or None,
+        }
     if route == "health":
         ok = _ensure_sidecar(ctx)
         # Additive fields only (旧字段全部保留): instance_id/sidecar_port let
@@ -809,6 +1000,18 @@ def post(ctx, route: str, data: dict):
         # prompt structure stays untouched.
         "skills": agent_tools._skill_catalog(ctx),
     }
+    # H-04: replay only when the sidecar has no live session for this
+    # conversation (restart/eviction). The sidecar also ignores replay
+    # on an existing entry, so a raced double-send cannot double-inject.
+    # Source is the just-saved conversation (current turn excluded by
+    # client_request_id / trailing-user strip in _build_replay).
+    _replay = _replay_for_payload(ctx, cid, saved, exclude_client_request_id=client_request_id,
+                                  exclude_last_user=content)
+    if _replay is not None:
+        payload["replay"] = _replay
+    # H-04 §4.4: attempt credentials are NEVER added to this payload —
+    # they ride the authenticated header channel only (see post() note
+    # below); replay/history text must never carry them.
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     # H5: carry the derived sidecar auth header so /agent/prompt can verify
     # the caller is this gateway (token-derived, no new user-configured key).
@@ -852,7 +1055,7 @@ def post(ctx, route: str, data: dict):
             # instead of discarding it wholesale on turn.failed.
             # §2.4: a card captured before the failing tool still lands here.
             try:
-                rolled = _save_assistant(ctx, cid, partial_reply or "（本轮部分完成）", [], question_request=question)
+                rolled = _save_assistant(ctx, cid, partial_reply or "（本轮部分完成）", [], question_request=question, tool_calls=partial_calls)
             except Exception:
                 rolled = _remove_last_user_turn(ctx, cid, content) or saved
         else:
@@ -889,7 +1092,7 @@ def post(ctx, route: str, data: dict):
     touched = list(dict.fromkeys(touched + created_ids))
     # Persist assistant reply exactly once (card backfilled inside).
     saved2 = _save_assistant(ctx, cid, reply or "（已处理）", touched,
-                             question_request=question, work_id_hint=work_id_hint)
+                             question_request=question, work_id_hint=work_id_hint, tool_calls=tool_calls)
     if question is not None:
         # Reflect the persisted backfill (turn_id/created_at) in the response.
         for m in reversed(saved2.get("messages") or []):

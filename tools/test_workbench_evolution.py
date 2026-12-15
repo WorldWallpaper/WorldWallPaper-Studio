@@ -191,3 +191,55 @@ class WorkbenchEvolutionTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class H10SelectContextTrimTest(unittest.TestCase):
+    """H-10 (2): prompt_block trims to ≤3 rules / ≤1 excerpt by stage;
+    bump_hits side effect unchanged (matched rules still bump)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        from workbench.server import Context
+        self.ctx = Context(Path.cwd(), Path(self.tmp.name), demo=True)
+
+    def test_planning_block_trims_rules_and_excerpts(self):
+        from workbench import evolution as evo
+        rec = {"attributes": {"render_stack": "webgl", "art_style": "水彩插画",
+                              "category": "城市", "interaction_mode": "page_scroll",
+                              "capabilities": ["gyro"]},
+               "plan": {"title": "t", "composition": "云层滑动", "motion": "波浪",
+                        "references": [{"url": "x"}]}}
+        before = {r["id"]: r.get("hits", 0) for r in evo.load_journal(self.ctx)["rules"]}
+        ctx_out = evo.select_context(self.ctx, rec, "planning", user_note="云 滑动", bump_hits=True)
+        block_rules = [ln for ln in ctx_out["prompt_block"].splitlines() if ln.startswith("- [")]
+        self.assertLessEqual(len(block_rules), 3, ctx_out["prompt_block"][:500])
+        # At most one excerpt heading; its body is a single ≤1800 excerpt.
+        self.assertLessEqual(ctx_out["prompt_block"].count("专项技法手册摘录"), 1)
+        after = {r["id"]: r.get("hits", 0) for r in evo.load_journal(self.ctx)["rules"]}
+        bumped = [k for k in before if after.get(k, 0) > before[k]]
+        self.assertTrue(bumped or ctx_out["rules"], "bump_hits must still fire on matched rules")
+        # bump_hits=False never writes.
+        before2 = dict(after)
+        evo.select_context(self.ctx, rec, "planning", user_note="云", bump_hits=False)
+        after2 = {r["id"]: r.get("hits", 0) for r in evo.load_journal(self.ctx)["rules"]}
+        self.assertEqual(before2, after2)
+        # H-10 acceptance 2 (prefix-char metering): reconstruct the OLD
+        #口径 block (6 rules + 2 excerpts from the same matched set) and
+        # assert the new block is strictly shorter; every stage ≤3.
+        old_rules = ctx_out["rules"][:6]
+        old_block = "【工作台自进化防翻车准则（源自历史创作纠偏，必须严格遵守）】\n" + "\n".join(
+            f"- [{r['code']} {r['title']}] {r['rule']}（避坑：{r.get('anti_pattern', '')}）" for r in old_rules)
+        # Second excerpt of the old口径: pad with a synthetic 1800-char
+        # excerpt (old code took playbooks[:2] each ≤1800).
+        old_block_full = old_block + "\n\n" + ("摘" * 1800)
+        self.assertLess(len(ctx_out["prompt_block"]), len(old_block_full),
+                        f"new={len(ctx_out['prompt_block'])} old={len(old_block_full)}")
+        for stage in ("planning", "concept", "implementation", "tagging"):
+            out = evo.select_context(self.ctx, rec, stage, user_note="云", bump_hits=False)
+            lines = [ln for ln in out["prompt_block"].splitlines() if ln.startswith("- [")]
+            self.assertLessEqual(len(lines), 3, f"{stage}: {len(lines)}")
+
+
+if __name__ == "__main__":
+    unittest.main()

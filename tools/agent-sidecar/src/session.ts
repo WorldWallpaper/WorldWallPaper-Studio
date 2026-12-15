@@ -34,8 +34,32 @@
  * Sessions are in-process only: a sidecar restart drops them. The Python
  * conversation store is the recovery authority — on restart the
  * Gateway replays history or the model re-reads state via tools.
+ *
+ * H-04 SPIKE CONCLUSION (Pi 1.10.0, FINAL §3-D6 / §6-M4 probe gate):
+ * - `session.prompt(text, options?)` accepts TEXT ONLY (PromptOptions has
+ *   no messages/history field: agent-session.d.ts:594,178) — paired
+ *   history CANNOT go through prompt().
+ * - `session.agent.state.messages = [...]` looks writable but the next
+ *   projection refresh (`_refreshFinalizedContext`, agent-session.js:648)
+ *   overwrites it from SessionManager entries; probe conv B proved the
+ *   injected texts never reached the provider.
+ * - `session.sessionManager.appendMessage(msg)` appends real session
+ *   entries; probe conv C proved paired user/assistant texts DO reach
+ *   the faux provider context (roles system,user,assistant,user,
+ *   assistant,user) even without an explicit refresh.
+ * CHOSEN PATH: gateway-built replay (WWP_REPLAY_TURNS, default 20) is
+ * injected ONLY into a freshly created entry via appendMessage before
+ * the live turn; existing entries ignore replay (double-inject guard).
+ * This is the SINGLE cold-recovery path (frozen contract): no snapshot
+ * read-back. History keeps truthful roles — never spliced into the
+ * current user text (buildTurnContext stays hints-only; join happens
+ * in the registry run() turn-text assembly).
+ * dispose() first flushes {messages, loadedSkills} to stateDir (when
+ * configured) BEFORE releasing memory — observability/backup only,
+ * never read back; idle eviction reuses the H-08
+ * `effectiveIdleEvictMs` floors (short >= 30min, long >= 2h).
  */
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentSession, AgentSessionEvent } from '@earendil-works/pi-coding-agent';
@@ -131,6 +155,14 @@ export interface SidecarConfig {
   turnTimeoutMs?: number;
   /** Working directory handed to Pi sessions (project-local discovery). */
   cwd?: string;
+  /**
+   * H-04: directory for durable Pi-session snapshots
+   * (`<stateDir>/<conversationId>.json`, written by dispose() BEFORE
+   * memory release). Observability/backup ONLY — never read back for
+   * cold recovery (gateway replay is the single cold path). Unset =
+   * no snapshot (legacy/tests). Gateway injects WWP_AGENT_STATE_DIR.
+   */
+  stateDir?: string;
 }
 
 /** Read the local Responses endpoint; credentials are resolved at request time. */
@@ -244,6 +276,47 @@ interface ConversationEntry {
 }
 
 const DEFAULT_MAX_QUEUE = 8;
+/** H-04: durable snapshot caps (plain-text window; mirrors gateway replay). */
+const SNAPSHOT_MAX_MESSAGES = 240;
+const SNAPSHOT_MAX_CONTENT = 8000;
+const SNAPSHOT_MAX_SKILLS = 16;
+
+interface SessionSnapshot {
+  version: 1;
+  conversation_id: string;
+  saved_at: number;
+  messages: { role: 'user' | 'assistant'; content: string }[];
+  loaded_skills: string[];
+}
+
+/** H-04: build the plain-text snapshot from live Pi messages (system
+ * excluded; only user/assistant text survives — tool internals are not
+ * replayed, matching the gateway's pure-text replay contract). */
+export function snapshotFromMessages(
+  messages: readonly unknown[],
+  loadedSkills: readonly string[],
+): { messages: { role: 'user' | 'assistant'; content: string }[]; loaded_skills: string[] } {
+  const out: { role: 'user' | 'assistant'; content: string }[] = [];
+  for (const raw of messages ?? []) {
+    if (!raw || typeof raw !== 'object') continue;
+    const m = raw as { role?: unknown; content?: unknown };
+    if (m.role !== 'user' && m.role !== 'assistant') continue;
+    const text = typeof m.content === 'string'
+      ? m.content
+      : Array.isArray(m.content)
+        ? m.content
+            .filter((p): p is { type: 'text'; text: string } => !!p && typeof p === 'object' && (p as { type?: unknown }).type === 'text')
+            .map((p) => p.text)
+            .join('')
+        : '';
+    const content = text.slice(0, SNAPSHOT_MAX_CONTENT);
+    if (content) out.push({ role: m.role, content });
+  }
+  return {
+    messages: out.slice(-SNAPSHOT_MAX_MESSAGES),
+    loaded_skills: [...new Set((loadedSkills ?? []).filter((s) => typeof s === 'string' && s.trim()))].slice(0, SNAPSHOT_MAX_SKILLS),
+  };
+}
 
 function assistantText(message: unknown): string {
   if (!message || typeof message !== 'object') return '';
@@ -324,6 +397,58 @@ export class SessionManagerRegistry {
 
   get size(): number {
     return this.#map.size;
+  }
+
+  /** H-04: live conversation ids (gateway health probe for replay gating). */
+  liveConversationIds(): string[] {
+    return [...this.#map.keys()];
+  }
+
+  #stateDir(): string | undefined {
+    const dir = this.#config.stateDir?.trim();
+    return dir ? dir : undefined;
+  }
+
+  #snapshotPath(conversationId: string): string | undefined {
+    const dir = this.#stateDir();
+    if (!dir || !/^[\w.-]+$/.test(conversationId)) return undefined;
+    return join(dir, `${conversationId}.json`);
+  }
+
+  /** H-04: flush-before-release. Writes the plain-text snapshot + loaded
+   * skills atomically (tmp+rename). Returns true when a file landed;
+   * failures are swallowed (dispose must never throw) and reported by
+   * the false return for tests/logging. */
+  #flushSnapshot(conversationId: string, entry: ConversationEntry): boolean {
+    const target = this.#snapshotPath(conversationId);
+    if (!target) return false;
+    try {
+      // Read from the SessionManager projection (source of truth):
+      // agent.state.messages can lag entries appended without a refresh
+      // (H-04 probe: replay entries reach the provider but may not yet
+      // be mirrored into state). Single typed path via the projection;
+      // empty when unavailable (snapshot is observability-only anyway).
+      let liveMsgs: readonly unknown[] = [];
+      try {
+        const proj = entry.session.sessionManager.buildSessionProjection() as { messages?: readonly unknown[] };
+        if (Array.isArray(proj.messages)) liveMsgs = proj.messages;
+      } catch { /* keep empty */ }
+      const snap = snapshotFromMessages(liveMsgs, this.skillGuard.loadedNames(conversationId));
+      const payload: SessionSnapshot = {
+        version: 1,
+        conversation_id: conversationId,
+        saved_at: Date.now(),
+        messages: snap.messages,
+        loaded_skills: snap.loaded_skills,
+      };
+      mkdirSync(this.#stateDir()!, { recursive: true });
+      const tmp = `${target}.tmp-${process.pid}`;
+      writeFileSync(tmp, `${JSON.stringify(payload)}\n`, 'utf8');
+      renameSync(tmp, target);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** Bridge config handed to every tool's execute(). */
@@ -489,27 +614,30 @@ export class SessionManagerRegistry {
   }
 
   /** Check local model/credential configuration, without a billable API request. */
-  async health(): Promise<{ ok: boolean; model?: string; error?: string }> {
+  /** H-04: live ids ride health so the gateway replays only when the
+   * sidecar holds no live session for the conversation. */
+  async health(): Promise<{ ok: boolean; model?: string; error?: string; conversations?: string[] }> {
+    const live = this.liveConversationIds();
     try {
       const runtime = await this.#runtime();
       if (this.#config.fakeModel) {
-        return { ok: true, model: this.#resolvedModel ? `${this.#resolvedModel.provider}/${this.#resolvedModel.id}` : 'wwp-fake/wwp-fake-model' };
+        return { ok: true, model: this.#resolvedModel ? `${this.#resolvedModel.provider}/${this.#resolvedModel.id}` : 'wwp-fake/wwp-fake-model', conversations: live };
       }
       const ref = this.#config.modelRef?.trim();
       if (ref) {
         await this.resolveModel();
         const ok = this.#resolvedModel ? Boolean(await runtime.checkAuth(this.#resolvedModel.provider)) : false;
         return ok
-          ? { ok: true, model: ref }
-          : { ok: false, model: ref, error: `模型 ${ref} 未配置凭据/未登录（provider=${this.#resolvedModel?.provider}）` };
+          ? { ok: true, model: ref, conversations: live }
+          : { ok: false, model: ref, conversations: live, error: `模型 ${ref} 未配置凭据/未登录（provider=${this.#resolvedModel?.provider}）` };
       }
       // Default: report the locally registered Codex endpoint when present
       // (it is the intended production path), else the Pi catalog default.
       if (this.#resolvedModel) {
         const ok = Boolean(await runtime.checkAuth(this.#resolvedModel.provider));
         return ok
-          ? { ok: true, model: `${this.#resolvedModel.provider}/${this.#resolvedModel.id}` }
-          : { ok: false, model: `${this.#resolvedModel.provider}/${this.#resolvedModel.id}`, error: `本地 Codex 模型未配置凭据（provider=${this.#resolvedModel.provider}），请确认 CODEX_HOME 下的 auth.json 或 OPENAI_API_KEY` };
+          ? { ok: true, model: `${this.#resolvedModel.provider}/${this.#resolvedModel.id}`, conversations: live }
+          : { ok: false, model: `${this.#resolvedModel.provider}/${this.#resolvedModel.id}`, conversations: live, error: `本地 Codex 模型未配置凭据（provider=${this.#resolvedModel.provider}），请确认 CODEX_HOME 下的 auth.json 或 OPENAI_API_KEY` };
       }
       const available = await runtime.getAvailable();
       if (available.length === 0) {
@@ -520,9 +648,9 @@ export class SessionManagerRegistry {
         };
       }
       const first = available[0]!;
-      return { ok: true, model: `${first.provider}/${first.id}` };
+      return { ok: true, model: `${first.provider}/${first.id}`, conversations: live };
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false, conversations: live, error: err instanceof Error ? err.message : String(err) };
     }
   }
 
@@ -663,6 +791,48 @@ export class SessionManagerRegistry {
       this.#project(entry, conversationId, event, emit);
     });
     entry.unsubscribe = unsubscribe;
+    // H-04 cold recovery (spike-proven path only, FINAL §3-D6): replay
+    // paired plain-text history into the FRESH session via
+    // sessionManager.appendMessage entries (state.messages assignment is
+    // overwritten by the next projection refresh — probe conv B), and
+    // rebuild the skill guard from history facts (successful load_skill
+    // names only — never a persisted session boolean). Existing entries
+    // never reach here, so replay can never double-inject. SINGLE cold
+    // path (frozen contract): gateway-built hints.replay only. The
+    // dispose snapshot (#flushSnapshot) is observability/backup ONLY —
+    // it is never read back here (it would bypass the gateway window
+    // and current-turn exclusion, re-injecting the flushed live turn).
+    const replayMsgs = hints.replay?.messages;
+    const replaySkills = hints.replay?.loaded_skill_names;
+    if (replayMsgs?.length) {
+      const now = Date.now();
+      for (const [i, m] of replayMsgs.entries()) {
+        const content = String(m.content ?? '').slice(0, SNAPSHOT_MAX_CONTENT);
+        if (!content) continue;
+        const ts = now - (replayMsgs.length - i) * 1000;
+        try {
+          if (m.role === 'assistant') {
+            session.sessionManager.appendMessage({
+              role: 'assistant',
+              content: [{ type: 'text', text: content }],
+              api: 'wwp-replay',
+              provider: 'wwp-replay',
+              model: 'wwp-replay',
+              usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+              stopReason: 'stop',
+              timestamp: ts,
+            } as never);
+          } else if (m.role === 'user') {
+            session.sessionManager.appendMessage({ role: 'user', content, timestamp: ts } as never);
+          }
+        } catch {
+          /* replay is best-effort context; a bad entry must not kill the turn */
+        }
+      }
+    }
+    for (const name of replaySkills ?? []) {
+      if (typeof name === 'string' && name.trim()) this.skillGuard.markLoaded(conversationId, name);
+    }
     this.#map.set(conversationId, entry);
     return entry;
   }
@@ -985,6 +1155,10 @@ export class SessionManagerRegistry {
   dispose(conversationId: string): void {
     const entry = this.#map.get(conversationId);
     if (!entry) return;
+    // H-04: flush BEFORE releasing memory (idle eviction included) so a
+    // restart/eviction never loses the durable snapshot. Best-effort:
+    // #flushSnapshot never throws; stateDir unset -> no-op false.
+    this.#flushSnapshot(conversationId, entry);
     // Isolate in-flight events before teardown so a late callback can
     // never project into any successor session reusing this entry slot.
     entry.epoch += 1;
