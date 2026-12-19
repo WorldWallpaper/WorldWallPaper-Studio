@@ -471,6 +471,9 @@ def save_uploaded_image(ctx, wid: str, data_url_or_b64: str) -> str:
 
 
 def image_config(ctx) -> dict:
+    from .ai_settings import image_profile
+    if profile := image_profile(ctx):
+        return profile
     if not ctx.demo and not (os.environ.get("WWP_IMAGE_BASE_URL") or os.environ.get("WWP_IMAGE_API_KEY")):
         reason = ""
         try:

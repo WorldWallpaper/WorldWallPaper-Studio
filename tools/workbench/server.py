@@ -19,7 +19,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 WEB = Path(__file__).resolve().parent
-MODULES = {'skills', 'trends', 'pipeline', 'evolution', 'agent_tools', 'agent_gateway', 'run_store', 'scheduler_lock', 'run_dispatcher'}
+MODULES = {'ai_settings', 'skills', 'trends', 'pipeline', 'evolution', 'agent_tools', 'agent_gateway', 'run_store', 'scheduler_lock', 'run_dispatcher'}
 # FINAL §4.15 stable error-code table — the ONLY codes server.handle may
 # serialise into error bodies. Declaring a code anywhere else (or a stray
 # `code` attribute on an unrelated exception) must never reach the wire.
@@ -329,6 +329,8 @@ def handle(handler, ctx, method):
                         and site not in ('cross-site', 'same-site')
                         and (request_origin == origin or site == 'same-origin')
                     )
+                    if module == "ai_settings" and not (session_ok and trusted_headers):
+                        raise PermissionError("请在当前工作台打开 AI 设置。")
                     if not session_ok and not trusted_headers:
                         raise PermissionError('无法确认提交来自当前工作台，请刷新本机工作台后重试。')
                     result = service.post(ctx, route, data)
@@ -346,7 +348,7 @@ def handle(handler, ctx, method):
                     # H-15: new health/live + health/ready joins the D4
                     # trusted-header gate (legacy health stays ungated
                     # for frontend compatibility).
-                    if module == 'run_store' or (module == 'agent_gateway' and route in ('health/live', 'health/ready')):
+                    if module in ('run_store', 'ai_settings') or (module == 'agent_gateway' and route in ('health/live', 'health/ready')):
                         _req_origin = handler.headers.get('Origin')
                         _site = handler.headers.get('Sec-Fetch-Site')
                         _trusted = (
@@ -376,6 +378,8 @@ def handle(handler, ctx, method):
                     if isinstance(marker, int) and 100 <= marker <= 599:
                         http_status = marker
                 handler.send_response(http_status)
+                if module == "ai_settings":
+                    handler.send_header("Cache-Control", "no-store")
                 body = json.dumps(result, ensure_ascii=False).encode()
                 handler.send_header('Content-Type', 'application/json; charset=utf-8')
                 handler.send_header('Content-Length', str(len(body)))
